@@ -110,11 +110,18 @@ $tests = @(
     @{ name = "test_x12_extlife"; src = "scripts\test_x12_extlife.c"; link = @("src\np_extlife.c"); runIn = "repo" },
     @{ name = "test_x5_gapdetect"; src = "scripts\test_x5_gapdetect.c"; link = @("src\np_gapdetect.c"); runIn = "repo" },
     @{ name = "test_dc1_decomp"; src = "scripts\test_dc1_decomp.c"; link = @("src\np_decomp.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
+    @{ name = "test_dc2_sourcegen"; src = "scripts\test_dc2_sourcegen.c"; link = @("src\np_dc2.c","src\np_decomp.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
+    @{ name = "test_dc3_typeinfer"; src = "scripts\test_dc3_typeinfer.c"; link = @("src\np_dc3.c","src\np_decomp.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
+    @{ name = "test_dc4_structrestore"; src = "scripts\test_dc4_structrestore.c"; link = @("src\np_dc4.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
+    @{ name = "test_dc5_verify"; src = "scripts\test_dc5_verify.c"; link = @("src\np_dc5.c","src\np_deq.c","src\np_integrity.c","src\np_dc2.c","src\np_decomp.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
+    @{ name = "test_dc8_review"; src = "scripts\test_dc8_review.c"; link = @("src\np_dc8.c","src\np_dc2.c","src\np_decomp.c","src\np_cfg.c","src\np_disasm.c","src\np_probe.c"); runIn = "repo" },
     @{ name = "test_r8_golden"; src = "scripts\test_r8_golden.c"; link = @("src\np_disasm.c", "src\np_probe.c"); runIn = "repo" },
     @{ name = "test_m2_review";    src = "scripts\test_m2_review.c";    link = @("src\np_review.c","src\np_patch.c","src\np_bytepatch.c","src\np_filesafety.c","src\np_integrity.c","src\np_job.c") },
     @{ name = "test_m4_plancard";  src = "scripts\test_m4_plancard.c";  link = @("src\np_plancard.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_probe.c","src\np_sqlite.c","src\np_toolinstall.c","src\np_toolchain.c","src\np_integrity.c","src\np_citation.c"); runIn = "repo" },
     @{ name = "test_m3_composer";  src = "scripts\test_m3_composer.c";  link = @("src\np_composer.c","src\np_review.c","src\np_patch.c","src\np_bytepatch.c","src\np_filesafety.c","src\np_integrity.c","src\np_job.c","src\np_capability.c","src\np_texttools.c","src\np_context.c","src\np_citation.c"); runIn = "repo" },
-    @{ name = "test_bt_builtins"; src = "scripts\test_bt_builtins.c"; link = @("src\np_bt.c", "src\np_bt_templates.c"); runIn = "repo" }
+    @{ name = "test_bt_builtins"; src = "scripts\test_bt_builtins.c"; link = @("src\np_bt.c", "src\np_bt_templates.c"); runIn = "repo" },
+    @{ name = "test_h6_btgen"; src = "scripts\test_h6_btgen.c"; link = @("src\np_btgen.c", "src\np_bt.c"); runIn = "repo" },
+    @{ name = "test_h5_texthex"; src = "scripts\test_h5_texthex.c"; link = @("src\np_texthex.c"); runIn = "repo" }
 )
 
 $fail = 0

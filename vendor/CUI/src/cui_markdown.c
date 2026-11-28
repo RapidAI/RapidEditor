@@ -3432,6 +3432,12 @@ cui_markdown_result cui_markdown_ex(cui_ctx *ui, const char *id_str, const char 
     for (int k = 0; k < len; k++) if (text[k] == '\n') nlines++;
     md_line *lines = cui__frame_alloc(ui, sizeof(md_line) * (size_t)nlines);
     int n = 0, st = 0;
+    /* Skip a leading UTF-8 BOM so it cannot pollute the first block: a BOM
+     * before a table header made md_cells count one extra column, so the
+     * delimiter row no longer matched and the whole table fell back to text. */
+    if (len >= 3 && (unsigned char)text[0] == 0xEF &&
+        (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
+        st = 3;
     for (int k = 0; k <= len; k++) {
         if (k < len && text[k] != '\n') continue;
         int e = k;

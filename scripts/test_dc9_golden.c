@@ -48,16 +48,48 @@ static void test_golden(void) {
 
 static void test_equivalent(void) {
     np_deq_golden_t g = np_deq_make_golden("x64", "checksum", KP, 7);
-    fake_ctx c = { NP_DEQ_V3_HUMAN, 0 };
-    np_deq_result_t r = np_deq_evaluate(NP_DEQ_V3_HUMAN, "orig bytes",
+    fake_ctx c = { NP_DEQ_V2_BEHAVIOUR, 0 };
+    /* 蓝图 L869：只有 V0/V1/V2 通过且 golden 匹配才可标 EQUIVALENT。 */
+    np_deq_result_t r = np_deq_evaluate(NP_DEQ_V2_BEHAVIOUR, "orig bytes",
         "candidate source", fake_check, &c, &g, KP, 7, "");
-    CHECK(c.calls == 4);                       /* V0..V3 all run */
+    CHECK(c.calls == 3);                       /* V0..V2 run */
     CHECK(r.verdict == NP_DEQ_EQUIVALENT);
-    CHECK(r.achieved_level == NP_DEQ_V3_HUMAN);
+    CHECK(r.achieved_level == NP_DEQ_V2_BEHAVIOUR);
     CHECK(r.golden_matched);
-    CHECK(r.nchecks == 4);
+    CHECK(r.nchecks == 3);
     char sum[256]; np_deq_summary(&r, sum, sizeof sum);
     CHECK(strstr(sum, "等价") != NULL);
+}
+
+/* 蓝图 L869：V3 人工审查通过也只能是「未验证候选」，绝不标等价。 */
+static void test_v3_never_equivalent(void) {
+    np_deq_golden_t g = np_deq_make_golden("x64", "checksum", KP, 7);
+    fake_ctx c = { NP_DEQ_V3_HUMAN, 0 };
+    np_deq_result_t r = np_deq_evaluate(NP_DEQ_V3_HUMAN, "orig", "cand",
+        fake_check, &c, &g, KP, 7, "");
+    CHECK(c.calls == 4);                       /* V0..V3 all run */
+    CHECK(r.verdict == NP_DEQ_UNVERIFIED);
+    CHECK(r.achieved_level == NP_DEQ_V3_HUMAN);
+    CHECK(r.golden_matched);                   /* 即使 golden 匹配也不等价 */
+    CHECK(strstr(r.known_gaps, "未验证候选") != NULL);
+    char sum[256]; np_deq_summary(&r, sum, sizeof sum);
+    CHECK(strstr(sum, "未验证") != NULL);
+}
+
+/* 差异未解释（detail 为空）→ 标「不可信」；fail-closed 早退用 NONE 哨兵。 */
+static void test_unexplained_untrustworthy(void) {
+    fake_ctx c = { NP_DEQ_V0_REASSEMBLY, 0 };
+    np_deq_result_t r = np_deq_evaluate(NP_DEQ_V2_BEHAVIOUR, "orig", "cand",
+        fake_check, &c, NULL, KP, 7, "");
+    CHECK(r.verdict == NP_DEQ_NOT_EQUIVALENT);
+    CHECK(r.achieved_level == NP_DEQ_V0_REASSEMBLY);
+    CHECK(!r.untrustworthy);                   /* fake_check 提供了 detail */
+    /* 无验证器：未达到任何级别（NONE 哨兵） */
+    np_deq_result_t r2 = np_deq_evaluate(NP_DEQ_V2_BEHAVIOUR, "orig", "cand",
+        NULL, NULL, NULL, KP, 7, "");
+    CHECK(r2.verdict == NP_DEQ_UNVERIFIED);
+    CHECK(r2.achieved_level == NP_DEQ_LEVEL_NONE);
+    CHECK(r2.nchecks == 0);
 }
 
 static void test_fail_closed(void) {
@@ -118,6 +150,8 @@ static void test_arch_goldens(void) {
 int main(void) {
     test_golden();
     test_equivalent();
+    test_v3_never_equivalent();
+    test_unexplained_untrustworthy();
     test_fail_closed();
     test_no_golden_never_equivalent();
     test_golden_mismatch_blocks();

@@ -569,7 +569,11 @@ static void bt_exec_decl(bt_vm *v, bt_type *ty, const char *prefix) {
             char cp[BT_NAME_CAP];
             if (is_array) bt_compose(cp, sizeof cp, prefix, var, (int)i, true);
             else snprintf(cp, sizeof cp, "%s%s", prefix, var);
-            strcat(cp, ".");
+            {
+                /* 可移植地追加 '.'，避开 MSVC C4996(strcat) 且不引入私有 API */
+                size_t cplen = strlen(cp);
+                if (cplen + 1 < sizeof cp) { cp[cplen] = '.'; cp[cplen + 1] = '\0'; }
+            }
             bt_exec_struct(v, ty->st, cp, parent);
         }
         if (parent >= 0 && v->out && parent < v->out->count)

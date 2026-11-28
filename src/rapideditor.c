@@ -31,6 +31,8 @@
 #include "np_templates_online.h"
 #include "np_bt.h"
 #include "np_bt_templates.h"
+#include "np_btgen.h"           /* H6: AI 生成二进制模板与结构树（候选·只读） */
+#include "np_texthex.h"         /* H5: 文本↔Hex 联动上下文（默认只发选区·只读） */
 #include "np_latex_table.h"
 #include "np_latex_tidy.h"
 #include "np_latex_html.h"
@@ -59,6 +61,11 @@
 #include "np_cfg.h"            /* R3: 函数边界与控制流图（启发式 L1） */
 #include "np_revasst.h"        /* R5: AI 逆向助手（只读，命名待确认） */
 #include "np_decomp.h"         /* DC1: 反编译后端桥接（候选·待确认，只读） */
+#include "np_dc2.h"            /* DC2: AI 函数级高级源码生成（候选·待确认，只读） */
+#include "np_dc3.h"            /* DC3: 类型与函数签名推断（证据/置信度，不写符号表） */
+#include "np_dc4.h"            /* DC4: 控制流高级结构还原（CFG 模式识别，回跳锚点） */
+#include "np_dc5.h"            /* DC5: V0–V3 分级等价验证门面（候选·未验证，fail-closed） */
+#include "np_dc8.h"            /* DC8: 候选源码审查与生命周期（只读，写回必须 Patch Job） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -610,6 +617,35 @@ typedef struct notepad {
     char dc_status[200];
     bool dc_done;
     int  dc_func;                       /* 反编译的函数下标 */
+    /* DC2: AI 函数级候选源码（内置签名模板 / 注入 AI 后端） ------------- */
+    np_dc2_result_t dc2_result;         /* 候选源码（全局实例，避免栈溢出） */
+    char dc2_md[32768];                 /* 渲染后的 Markdown（复制用） */
+    char dc2_ctx[NP_DC2_MAX_CTX];       /* 供 AI 工作台的上下文包 */
+    char dc2_status[200];
+    int  dc2_lang;                      /* 0 C / 1 C++ / 2 Rust / 3 伪代码 */
+    bool dc2_done;
+    /* DC3: 类型与函数签名推断（候选·待确认，不写符号表） ------------------- */
+    np_dc3_result_t dc3_result;         /* 全局实例，避免栈溢出 */
+    char dc3_md[NP_DC3_MAX_RENDER];
+    bool dc3_done;
+    /* DC4: 控制流高级结构还原（候选，回跳锚点） ---------------------------- */
+    np_dc4_result_t dc4_result;         /* 全局实例，避免栈溢出 */
+    char dc4_md[NP_DC4_MAX_RENDER];
+    bool dc4_done;
+    /* DC5: V0–V3 分级等价验证（候选·未验证，fail-closed） ----------------- */
+    np_dc5_result_t dc5_result;         /* 全局实例，避免栈溢出 */
+    char dc5_md[NP_DC5_MAX_RENDER];
+    char dc5_ctx[NP_DC5_MAX_CTX];       /* 验证上下文包（复制供外部注入器） */
+    char dc5_input[4096];               /* 粘贴的回填结果（V0:PASS:...） */
+    int  dc5_required;                  /* 要求级别 0..3（V0..V3） */
+    bool dc5_done;
+    /* DC8: 候选源码审查与生命周期（只读审查会话，写回必须 Patch Job） ---- */
+    np_dc8_session_t dc8_session;       /* 全局实例，避免栈溢出 */
+    char dc8_md[NP_DC8_MAX_OUT];        /* 审查报告 Markdown */
+    char dc8_guidance[512];             /* 写回被拦截时的 Patch Job 引导文案 */
+    int  dc8_sel;                       /* 当前选中的候选函数下标 */
+    bool dc8_opened;                    /* 是否已打开生成文档 */
+    bool dc8_show_guidance;             /* 是否显示写回拦截引导 */
     /* R6: 补丁影响分析报告（当前字节 vs 对照版本） ---------------------- */
     bool dlg_pi;
     char pi_report[NP_PI_MAX_SUMMARY];
@@ -625,6 +661,20 @@ typedef struct notepad {
     int  bt_pick;                       /* selected builtin in the dialog */
     char bt_error[256];                 /* last parse error to show */
     char bt_custom_path[NP_PATH_CAP];   /* last custom template file loaded */
+    /* H6: AI 生成二进制模板（自然语言/样例 → np_bt DSL，候选·只读） ----- */
+    bool dlg_btgen;                     /* H6 生成对话框 */
+    int  btgen_mode;                    /* 0=内置启发式 1=AI 后端（剪贴板回填） */
+    char btgen_prompt[NP_BG_MAX_PROMPT];/* 自然语言描述 */
+    np_bg_result_t btgen_result;        /* 全局实例，避免栈溢出 */
+    char btgen_md[NP_BG_MAX_RENDER];    /* 生成报告 */
+
+    /* H5: 文本↔Hex 联动上下文（选区级·只读·候选） ----------------------- */
+    bool dlg_texthex;                   /* H5 联动对话框 */
+    int  th_dir;                        /* 0=Hex→文本 1=文本→Hex */
+    int  th_task;                       /* 0=解释 1=翻译（Hex→文本时有意义） */
+    np_th_result_t th_result;           /* 全局实例，避免栈溢出（~80KB） */
+    char th_md[NP_TH_MAX_CTX];          /* 渲染报告 */
+    char th_needle[512];                /* Text→Hex 待定位文本 */
 
     /* LaTeX table wizard (paste CSV/TSV -> three-line table) ---------- */
     bool dlg_latex_table;
@@ -973,6 +1023,15 @@ static void np_bt_clear(np_doc *d);
 static void np_bt_reparse(notepad *a, np_doc *d);
 static bool np_bt_load_file(const char *path, char *src, size_t src_cap,
                             char *name, size_t name_cap);
+/* H6 二进制模板生成（定义于 np_hex_pane 附近，对话框在前引用） */
+static void np_btgen_generate_ui(notepad *a);
+static void np_btgen_copy_ctx_ui(notepad *a);
+static void np_btgen_apply_ui(notepad *a);
+/* H5 文本↔Hex 联动（定义于 np_hex_pane 附近，对话框在前引用） */
+static void np_texthex_run_ui(notepad *a);
+static void np_texthex_copy_ctx_ui(notepad *a);
+static void np_texthex_ai_ui(notepad *a);
+static void np_texthex_goto_ui(notepad *a, int idx);
 /* AI assistant helpers (defined with the background workers, used by dialogs). */
 static void np_ai_start(notepad *a);
 static void np_maclaw_login_start(notepad *a);
@@ -1003,7 +1062,7 @@ static bool np_any_dialog(const notepad *a) {
            a->dlg_hexfind || np_tree_op_open ||
            a->dlg_settings || a->dlg_help || a->dlg_about || a->dlg_lang || a->dlg_find_files ||
            a->dlg_update || a->dlg_latex_tpl || a->dlg_tpl_online || a->dlg_tinytex ||
-           a->dlg_bt || a->dlg_latex_table || a->dlg_latex_tidy || a->dlg_latex_fonts ||
+           a->dlg_bt || a->dlg_btgen || a->dlg_latex_table || a->dlg_latex_tidy || a->dlg_latex_fonts ||
            a->dlg_math_preview || a->dlg_maclaw || a->dlg_reload ||
            a->dlg_llm_prov || a->dlg_ai_actions || a->dlg_smart_paste ||
            a->dlg_searchprof || a->dlg_mcp || a->dlg_kb || a->dlg_ti ||
@@ -4131,6 +4190,15 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
                         }
                     }
                 }
+                if (cui_button(ui, "AI 生成模板…", .variant = CUI_BUTTON_GHOST,
+                               .tooltip = "H6：自然语言/样例字节→字段模板 DSL（候选·只读）")) {
+                    a->btgen_mode = 0;
+                    a->btgen_prompt[0] = '\0';
+                    a->btgen_result.template[0] = '\0';
+                    a->btgen_md[0] = '\0';
+                    a->bt_error[0] = '\0';
+                    a->dlg_btgen = true;
+                }
                 if (bd && bd->bt_name[0] && cui_button(ui, "清除模板", .variant = CUI_BUTTON_GHOST)) {
                     np_bt_clear(bd);
                     a->dlg_bt = false;
@@ -4141,6 +4209,107 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
                     np_bt_apply(a, bd, bt->label, bt->source);
                     a->dlg_bt = false;
                 }
+            }
+        }
+    }
+
+    /* H6: AI 生成二进制模板（自然语言/样例 → np_bt DSL，候选·只读） ---- */
+    if (a->dlg_btgen) {
+        static const char *modes[] = { "内置启发式（样例字节）", "AI 后端（剪贴板回填）" };
+        cui_dialog(ui, "AI 生成二进制模板", &a->dlg_btgen,
+                   .description = "H6：自然语言/样例字节→字段模板 DSL；解析为结构树，点击字段高亮字节区间。候选·待确认，默认只读。",
+                   .width = 560) {
+            if (cui_tabs(ui, "btgen-mode", modes, 2, &a->btgen_mode)) { /* 切换生成方式 */ }
+            if (a->btgen_mode == 1) {
+                cui_input(ui, "btgen-prompt", a->btgen_prompt, sizeof a->btgen_prompt,
+                          .label = "格式描述（可选）", .placeholder = "例如：4 字节 magic + 小端 uint32 长度 + 字符串");
+                cui_text(ui, "流程：复制上下文 → 交给本地/外部 AI → 把生成的 .bt 脚本复制到剪贴板 → 点「回填并生成」。编辑器不联网、不 spawn。",
+                         .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            }
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "生成模板", .size = CUI_SIZE_SM))
+                    np_btgen_generate_ui(a);
+                if (a->btgen_mode == 1 &&
+                    cui_button(ui, "复制上下文", .size = CUI_SIZE_SM))
+                    np_btgen_copy_ctx_ui(a);
+            }
+            if (a->bt_error[0]) cui_text(ui, a->bt_error, .size = 11, .color = CUI_COLOR_DANGER);
+            if (a->btgen_result.template[0]) {
+                cui_text(ui, "模板预览（候选·待确认）：", .size = 11, .color = CUI_COLOR_ACCENT);
+                cui_text(ui, a->btgen_result.template, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, "取消", .variant = CUI_BUTTON_GHOST))
+                    a->dlg_btgen = false;
+                if (cui_button(ui, "应用到当前文件", .variant = CUI_BUTTON_PRIMARY,
+                               .disabled = !a->btgen_result.template[0]))
+                    np_btgen_apply_ui(a);
+            }
+        }
+    }
+
+    /* H5: 文本↔Hex 联动上下文对话框 */
+    if (a->dlg_texthex) {
+        static const char *dirs[] = { "Hex→文本（解释/翻译）", "文本→Hex（定位字节）" };
+        static const char *tasks[] = { "解释", "翻译" };
+        cui_dialog(ui, "文本↔Hex 联动上下文", &a->dlg_texthex,
+                   .description = "H5：默认只发选区，字节上限按 16 字节行边界硬约束；候选·待确认，默认只读，不写入。",
+                   .width = 560) {
+            if (cui_tabs(ui, "th-dir", dirs, 2, &a->th_dir)) {
+                a->th_md[0] = '\0';
+            }
+            np_doc *thd = np_cur(a);
+            if (a->th_dir == NP_TH_HEX_TO_TEXT) {
+                cui_tabs(ui, "th-task", tasks, 2, &a->th_task);
+                size_t so = thd ? thd->hexsel.start : 0;
+                size_t sl = thd ? thd->hexsel.length : 0;
+                if (thd && sl && so < (size_t)thd->len &&
+                    so + sl > (size_t)thd->len) sl = (size_t)thd->len - so;
+                {
+                    char sellabel[128];
+                    snprintf(sellabel, sizeof sellabel,
+                             "当前 Hex 选区：偏移 0x%llX · %llu 字节（未选则对当前文档从头取样）",
+                             (unsigned long long)so, (unsigned long long)sl);
+                    cui_text(ui, sellabel, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+                }
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "生成候选解释", .size = CUI_SIZE_SM))
+                        np_texthex_run_ui(a);
+                    if (cui_button(ui, "复制上下文", .size = CUI_SIZE_SM))
+                        np_texthex_copy_ctx_ui(a);
+                    if (cui_button(ui, "回填 AI 解释", .size = CUI_SIZE_SM,
+                                   .tooltip = "把外部 AI 的解释复制到剪贴板后回填；编辑器不联网/spawn"))
+                        np_texthex_ai_ui(a);
+                }
+            } else {
+                cui_text(ui, "输入或粘贴要定位的文本（UTF-8 原样字节），在二进制中查找全部命中，点击可回跳 Hex。",
+                         .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+                cui_input(ui, "th-needle", a->th_needle, sizeof a->th_needle,
+                          .label = "待定位文本", .placeholder = "例如：FILENAME");
+                if (cui_button(ui, "定位字节", .size = CUI_SIZE_SM))
+                    np_texthex_run_ui(a);
+                if (a->th_result.dir == NP_TH_TEXT_TO_HEX && a->th_result.nhits > 0) {
+                    cui_text(ui, "命中（点击回跳 Hex）：", .size = 11, .color = CUI_COLOR_ACCENT);
+                    for (int hi = 0; hi < a->th_result.nhits && hi < 12; hi++) {
+                        char hlabel[64];
+                        snprintf(hlabel, sizeof hlabel, "0x%llX（%llu 字节）",
+                                 (unsigned long long)a->th_result.hits[hi].offset,
+                                 (unsigned long long)a->th_result.hits[hi].length);
+                        if (cui_button(ui, hlabel, .size = CUI_SIZE_SM,
+                                       .variant = CUI_BUTTON_GHOST))
+                            np_texthex_goto_ui(a, hi);
+                    }
+                }
+            }
+            if (a->th_result.candidate &&
+                (a->th_result.explanation[0] || a->th_result.nhits > 0)) {
+                cui_text(ui, a->th_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+            cui_dialog_footer(ui) {
+                if (cui_button(ui, "关闭", .variant = CUI_BUTTON_GHOST))
+                    a->dlg_texthex = false;
             }
         }
     }
@@ -9538,6 +9707,210 @@ static void np_bt_apply(notepad *a, np_doc *d, const char *name, const char *src
     np_bt_reparse(a, d);
 }
 
+/* H6: 注入式 AI 后端——从剪贴板读取外部生成的 np_bt DSL 模板。
+ * 上下文包已复制到剪贴板（用户交给本地/外部 AI），此回调只读回结果。
+ * 本编辑器不 spawn、不联网、不硬链任何 LLM。 */
+static bool np_btgen_clipboard_backend(const char *context, char *out,
+                                       size_t cap, void *user)
+{
+    cui_ctx *ui = (cui_ctx *)user;
+    const char *text;
+    (void)context;  /* 上下文已由「复制上下文」按钮给出 */
+    if (!ui || !out || cap == 0) return false;
+    text = cui_get_clipboard_text(ui);
+    if (!text || !text[0]) return false;
+    snprintf(out, cap, "%s", text);
+    return true;
+}
+
+/* H6: 生成模板（内置启发式 / AI 后端剪贴板回填）。 */
+static void np_btgen_generate_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    np_bg_status_t st;
+    const uint8_t *bytes;
+    size_t len;
+    if (!d || !d->text || d->len <= 0) {
+        snprintf(a->bt_error, sizeof a->bt_error, "当前无字节数据可生成模板");
+        return;
+    }
+    bytes = (const uint8_t *)d->text;
+    len = (size_t)d->len;
+    a->btgen_md[0] = '\0';
+    if (a->btgen_mode == 0) {
+        st = np_bg_generate_builtin(bytes, len, d->path[0] ? d->path : "当前文档",
+                                    NP_BG_MAX_FIELDS, &a->btgen_result);
+    } else {
+        st = np_bg_generate_external(bytes, len, a->btgen_prompt,
+                                     d->path[0] ? d->path : "当前文档",
+                                     np_btgen_clipboard_backend, a->ui,
+                                     &a->btgen_result);
+    }
+    if (st != NP_BG_OK) {
+        snprintf(a->bt_error, sizeof a->bt_error, "生成失败：%s", np_bg_status_name(st));
+        return;
+    }
+    a->bt_error[0] = '\0';
+    if (np_bg_render(&a->btgen_result, a->btgen_md, sizeof a->btgen_md) < 0)
+        a->btgen_md[0] = '\0';
+    np_toast(a, "模板已生成", "候选·待确认 · 默认只读 · 需人工核对字段语义",
+             CUI_TONE_INFO);
+}
+
+/* H6: 把生成的模板应用到当前文档并解析为结构树（点击字段高亮字节）。 */
+static void np_btgen_apply_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    if (!d || !a->btgen_result.template[0]) return;
+    np_bt_apply(a, d, "AI 生成模板（候选）", a->btgen_result.template);
+    a->dlg_btgen = false;
+    a->dlg_bt = false;
+    np_toast(a, "已应用生成模板", "候选·待确认 · 字段高亮可点击定位", CUI_TONE_INFO);
+}
+
+/* H6: 复制生成上下文到剪贴板（供外部 AI 使用）。 */
+static void np_btgen_copy_ctx_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    char ctx[NP_BG_MAX_CTX];
+    int n;
+    if (!d || !d->text || d->len <= 0 || !a->ui) return;
+    n = np_bg_build_context((const uint8_t *)d->text, (size_t)d->len,
+                            a->btgen_prompt, d->path[0] ? d->path : "当前文档",
+                            ctx, sizeof ctx);
+    if (n <= 0) return;
+    cui_set_clipboard_text(a->ui, ctx);
+    np_toast(a, "已复制生成上下文", "样例仅含前 256 字节摘要 · 粘贴给本地/外部 AI 后回填",
+             CUI_TONE_INFO);
+}
+
+/* H5: 注入式 AI 后端——从剪贴板读取外部对选区串的「解释/翻译」。
+ * 上下文包已由「复制上下文」按钮给出；编辑器不 spawn、不联网。 */
+static bool np_texthex_clipboard_backend(const char *context, char *out,
+                                         size_t cap, void *user)
+{
+    cui_ctx *ui = (cui_ctx *)user;
+    const char *text;
+    (void)context;
+    if (!ui || !out || cap == 0) return false;
+    text = cui_get_clipboard_text(ui);
+    if (!text || !text[0]) return false;
+    snprintf(out, cap, "%s", text);
+    return true;
+}
+
+/* H5: 执行联动。Hex→文本用内置保守启发式；文本→Hex 用 needle 字节定位。 */
+static void np_texthex_run_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    np_th_status_t st;
+    if (!d || !d->text || d->len <= 0) {
+        np_toast(a, "当前无字节数据", "先打开一个文件", CUI_TONE_INFO);
+        return;
+    }
+    a->th_md[0] = '\0';
+    if (a->th_dir == NP_TH_HEX_TO_TEXT) {
+        size_t so = d->hexsel.start, sl = d->hexsel.length;
+        if (so >= (size_t)d->len) { so = 0; sl = 0; }
+        if (sl && so + sl > (size_t)d->len) sl = (size_t)d->len - so;
+        if (!sl) sl = (size_t)d->len;  /* 未选：对当前文档从头取样（有界） */
+        st = np_th_hex2text_builtin((const uint8_t *)d->text, so, sl,
+                                    (size_t)d->len, 0,
+                                    (np_th_task_t)a->th_task,
+                                    d->path[0] ? d->path : "当前文档",
+                                    &a->th_result);
+    } else {
+        if (!a->th_needle[0]) {
+            np_toast(a, "请先输入待定位文本", "按 UTF-8 原样字节查找", CUI_TONE_INFO);
+            return;
+        }
+        st = np_th_text2hex((const uint8_t *)d->text, (size_t)d->len,
+                            (const uint8_t *)a->th_needle,
+                            strlen(a->th_needle), 0,
+                            d->path[0] ? d->path : "当前文档",
+                            &a->th_result);
+    }
+    if (st != NP_TH_OK) {
+        memset(&a->th_result, 0, sizeof a->th_result);
+        np_toast(a, "联动失败", np_th_status_name(st), CUI_TONE_INFO);
+        return;
+    }
+    if (np_th_render(&a->th_result, a->th_md, sizeof a->th_md) < 0)
+        a->th_md[0] = '\0';
+    np_toast(a, "联动结果已生成", "候选·待确认 · 默认只读 · 可点击命中回跳",
+             CUI_TONE_INFO);
+}
+
+/* H5: 回填外部 AI 的解释/翻译（注入回调）。 */
+static void np_texthex_ai_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    np_th_status_t st;
+    size_t so, sl;
+    if (!d || !d->text || d->len <= 0) return;
+    so = d->hexsel.start; sl = d->hexsel.length;
+    if (so >= (size_t)d->len) { so = 0; sl = 0; }
+    if (sl && so + sl > (size_t)d->len) sl = (size_t)d->len - so;
+    if (!sl) sl = (size_t)d->len;
+    st = np_th_hex2text_external((const uint8_t *)d->text, so, sl,
+                                 (size_t)d->len, 0,
+                                 (np_th_task_t)a->th_task,
+                                 d->path[0] ? d->path : "当前文档",
+                                 np_texthex_clipboard_backend, a->ui,
+                                 &a->th_result);
+    if (st != NP_TH_OK) {
+        memset(&a->th_result, 0, sizeof a->th_result);
+        a->th_md[0] = '\0';
+        np_toast(a, "回填失败", np_th_status_name(st), CUI_TONE_INFO);
+        return;
+    }
+    if (np_th_render(&a->th_result, a->th_md, sizeof a->th_md) < 0)
+        a->th_md[0] = '\0';
+    np_toast(a, "已回填 AI 解释", "候选·待确认 · 语义需人工核对", CUI_TONE_INFO);
+}
+
+/* H5: 把联动上下文复制到剪贴板（供外部 AI 使用）。 */
+static void np_texthex_copy_ctx_ui(notepad *a)
+{
+    np_doc *d = np_cur(a);
+    char ctx[NP_TH_MAX_CTX];
+    np_th_string_t strs[NP_TH_MAX_STRINGS];
+    size_t so, sl, send;
+    bool trunc;
+    size_t trunc_at;
+    int ns;
+    if (!d || !d->text || d->len <= 0 || !a->ui) return;
+    so = d->hexsel.start; sl = d->hexsel.length;
+    if (so >= (size_t)d->len) { so = 0; sl = 0; }
+    if (sl && so + sl > (size_t)d->len) sl = (size_t)d->len - so;
+    if (!sl) sl = (size_t)d->len;
+    send = np_th_clamp(so, sl, (size_t)d->len, 0, &trunc, &trunc_at);
+    if (!send) return;
+    ns = np_th_extract_strings((const uint8_t *)d->text, so, send,
+                               NP_TH_MIN_PRINT, strs, NP_TH_MAX_STRINGS);
+    if (np_th_build_context_hex2text((const uint8_t *)d->text, so, send,
+                                     strs, ns, trunc, trunc_at,
+                                     (np_th_task_t)a->th_task,
+                                     d->path[0] ? d->path : "当前文档",
+                                     ctx, sizeof ctx) <= 0)
+        return;
+    cui_set_clipboard_text(a->ui, ctx);
+    np_toast(a, "已复制联动上下文", "仅含选区摘要与可打印串 · 粘贴给本地/外部 AI 后回填",
+             CUI_TONE_INFO);
+}
+
+/* H5: 点击命中回跳 Hex 选区。 */
+static void np_texthex_goto_ui(notepad *a, int idx)
+{
+    np_doc *d = np_cur(a);
+    if (!d || idx < 0 || idx >= a->th_result.nhits) return;
+    d->hexsel.start = a->th_result.hits[idx].offset;
+    d->hexsel.length = a->th_result.hits[idx].length;
+    d->hexsel.cursor = d->hexsel.start;
+    cui_hex_view_goto(a->ui, d->editor_id, d->hexsel.cursor);
+    np_toast(a, "已回跳命中", "选区已定位到该字节区间", CUI_TONE_INFO);
+}
+
 /* Re-run the active template if the buffer changed since the last parse.
  * Forward-declared because np_bt_apply is defined before it. */
 static void np_bt_reparse(notepad *a, np_doc *d) {
@@ -10021,6 +10394,11 @@ static void np_r3_analyze(notepad *a, np_doc *d)
     a->cfg_mermaid[0] = '\0';
     a->rev_done = false;                 /* 文档/图变化，旧分析结果失效 */
     a->dc_done = false;                  /* CFG 变化，旧反编译候选失效 */
+    a->dc2_done = false;                 /* 连带：旧候选源码失效 */
+    a->dc3_done = false;                 /* 连带：旧类型推断失效 */
+    a->dc4_done = false;                 /* 连带：旧控制流结构失效 */
+    a->dc5_done = false;                 /* 连带：旧等价验证失效 */
+    a->dc8_opened = false;               /* 连带：旧审查会话失效 */
     n = np_disasm_count(a->disasm);
     if (!n) {
         snprintf(a->cfg_status, sizeof a->cfg_status,
@@ -10066,6 +10444,11 @@ static void np_dc_generate_func(notepad *a, np_doc *d, int func_index)
     np_dc_status_t st;
 
     a->dc_done = false;
+    a->dc2_done = false;                 /* DC1 候选变化，DC2 源码失效 */
+    a->dc3_done = false;                 /* DC1 候选变化，DC3 类型推断失效 */
+    a->dc4_done = false;                 /* DC1 候选变化，DC4 控制流结构失效 */
+    a->dc5_done = false;                 /* DC1 候选变化，DC5 等价验证失效 */
+    a->dc8_opened = false;               /* DC1 候选变化，DC8 审查会话失效 */
     a->dc_func = func_index;
     a->dc_md[0] = '\0';
     if (!d || func_index < 0 || func_index >= a->cfg.nfuncs) {
@@ -10097,6 +10480,327 @@ static void np_dc_generate_func(notepad *a, np_doc *d, int func_index)
              "候选·待确认 · 内置启发式 · %d 行 · 逐行 offset 映射 · 置信度 %d/100",
              a->dc_result.nlines, a->dc_result.conf);
     a->dc_done = true;
+}
+
+/* DC2: 从 DC1 候选生成函数级候选源码（内置签名模板，只读、不覆盖原文件）。 */
+static void np_dc2_generate_ui(notepad *a, np_doc *d)
+{
+    np_dc2_status_t st;
+    np_dc2_lang_t lang = (np_dc2_lang_t)a->dc2_lang;
+    if (lang < NP_DC2_C || lang > NP_DC2_PSEUDO) lang = NP_DC2_C;
+    a->dc2_done = false;
+    a->dc2_md[0] = '\0';
+    if (!a->dc_done || !d) {
+        snprintf(a->dc2_status, sizeof a->dc2_status,
+                 "请先对函数执行「反编译」生成 DC1 候选");
+        return;
+    }
+    st = np_dc2_generate_builtin(&a->dc_result, lang, d->path, &a->dc2_result);
+    if (st != NP_DC2_OK) {
+        snprintf(a->dc2_status, sizeof a->dc2_status, "生成失败：%s",
+                 np_dc2_status_name(st));
+        return;
+    }
+    if (np_dc2_render(&a->dc2_result, a->dc2_md, sizeof a->dc2_md) < 0)
+        a->dc2_md[0] = '\0';
+    snprintf(a->dc2_status, sizeof a->dc2_status,
+             "候选·待确认 · %s · 内置签名模板 · %d 行 · 未经 DC5 等价验证",
+             np_dc2_lang_name(lang), a->dc2_result.nlines);
+    a->dc2_done = true;
+}
+
+/* DC2 注入回调：把剪贴板中用户粘贴的 AI 输出当作后端结果。
+ * 本模块/UI 不联网、不 spawn 进程、不硬链 LLM；只做清洗与锚点映射。 */
+typedef struct { const char *text; } np_dc2_clip_t;
+
+static bool np_dc2_clip_backend(const char *context, np_dc2_lang_t lang,
+                                char *out, size_t cap, void *user)
+{
+    np_dc2_clip_t *c = (np_dc2_clip_t *)user;
+    (void)context; (void)lang;
+    if (!c || !c->text || !c->text[0]) return false;
+    snprintf(out, cap, "%s", c->text);
+    return true;
+}
+
+/* DC2: 从剪贴板导入 AI 生成的候选源码（经注入回调 → 清洗 + offset 锚点映射）。 */
+static void np_dc2_import_ui(notepad *a, np_doc *d)
+{
+    np_dc2_status_t st;
+    np_dc2_lang_t lang = (np_dc2_lang_t)a->dc2_lang;
+    np_dc2_clip_t clip;
+    const char *text;
+    if (lang < NP_DC2_C || lang > NP_DC2_PSEUDO) lang = NP_DC2_C;
+    a->dc2_done = false;
+    a->dc2_md[0] = '\0';
+    if (!a->dc_done || !d || !a->ui) {
+        snprintf(a->dc2_status, sizeof a->dc2_status,
+                 "请先对函数执行「反编译」，并确保剪贴板有 AI 输出");
+        return;
+    }
+    text = cui_get_clipboard_text(a->ui);
+    if (!text || !text[0]) {
+        snprintf(a->dc2_status, sizeof a->dc2_status, "剪贴板为空");
+        return;
+    }
+    clip.text = text;
+    st = np_dc2_generate_external(&a->dc_result, lang, np_dc2_clip_backend,
+                                  &clip, d->path, &a->dc2_result);
+    if (st != NP_DC2_OK) {
+        snprintf(a->dc2_status, sizeof a->dc2_status, "导入失败：%s",
+                 np_dc2_status_name(st));
+        return;
+    }
+    if (np_dc2_render(&a->dc2_result, a->dc2_md, sizeof a->dc2_md) < 0)
+        a->dc2_md[0] = '\0';
+    snprintf(a->dc2_status, sizeof a->dc2_status,
+             "候选·待确认 · %s · AI 后端（剪贴板导入） · %d 行 · 未经 DC5 等价验证",
+             np_dc2_lang_name(lang), a->dc2_result.nlines);
+    a->dc2_done = true;
+}
+
+/* DC3: 从当前函数的指令推断类型与签名（候选·待确认，不写符号表）。 */
+static void np_dc3_infer_ui(notepad *a, np_doc *d)
+{
+    np_dc3_status_t st;
+    np_disasm_insn_t *arr;
+    size_t n, k;
+    a->dc3_done = false;
+    a->dc3_md[0] = '\0';
+    if (!d || a->dc_func < 0 || a->dc_func >= a->cfg.nfuncs) {
+        np_toast(a, "类型推断失败", "请先分析函数并生成反编译候选",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    n = np_disasm_count(a->disasm);
+    if (!n || n >= 100000) {
+        np_toast(a, "类型推断失败", "无已解码指令", CUI_TONE_WARNING);
+        return;
+    }
+    arr = (np_disasm_insn_t *)calloc(n, sizeof(*arr));
+    if (!arr) {
+        np_toast(a, "类型推断失败", "内存不足", CUI_TONE_WARNING);
+        return;
+    }
+    for (k = 0; k < n; k++) {
+        const np_disasm_insn_t *p = np_disasm_at(a->disasm, k);
+        if (p) arr[k] = *p;
+    }
+    st = np_dc3_infer(arr, n, &a->cfg, a->dc_func, &a->dc_result,
+                      d->path, &a->dc3_result);
+    free(arr);
+    if (st != NP_DC3_OK) {
+        np_toast(a, "类型推断失败", np_dc3_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc3_render(&a->dc3_result, a->dc3_md, sizeof a->dc3_md) < 0)
+        a->dc3_md[0] = '\0';
+    a->dc3_done = true;
+}
+
+/* DC4: 从当前函数 CFG 还原候选高级控制流结构（只读，回跳锚点）。 */
+static void np_dc4_restore_ui(notepad *a, np_doc *d)
+{
+    np_dc4_status_t st;
+    np_disasm_insn_t *arr;
+    size_t n, k;
+    a->dc4_done = false;
+    a->dc4_md[0] = '\0';
+    if (!d || a->dc_func < 0 || a->dc_func >= a->cfg.nfuncs) {
+        np_toast(a, "控制流还原失败", "请先分析函数", CUI_TONE_WARNING);
+        return;
+    }
+    n = np_disasm_count(a->disasm);
+    if (!n || n >= 100000) {
+        np_toast(a, "控制流还原失败", "无已解码指令", CUI_TONE_WARNING);
+        return;
+    }
+    arr = (np_disasm_insn_t *)calloc(n, sizeof(*arr));
+    if (!arr) {
+        np_toast(a, "控制流还原失败", "内存不足", CUI_TONE_WARNING);
+        return;
+    }
+    for (k = 0; k < n; k++) {
+        const np_disasm_insn_t *p = np_disasm_at(a->disasm, k);
+        if (p) arr[k] = *p;
+    }
+    st = np_dc4_restore(&a->cfg, a->dc_func, arr, n, d->path, &a->dc4_result);
+    free(arr);
+    if (st != NP_DC4_OK) {
+        np_toast(a, "控制流还原失败", np_dc4_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc4_render(&a->dc4_result, a->dc4_md, sizeof a->dc4_md) < 0)
+        a->dc4_md[0] = '\0';
+    a->dc4_done = true;
+}
+
+/* DC5: 构建验证上下文包并复制到剪贴板（供外部隔离注入器使用）。 */
+static void np_dc5_copy_context_ui(notepad *a, np_doc *d)
+{
+    np_deq_level_t req = (np_deq_level_t)a->dc5_required;
+    int n;
+    (void)d;
+    if (req < NP_DEQ_V0_REASSEMBLY || req > NP_DEQ_V3_HUMAN) req = NP_DEQ_V2_BEHAVIOUR;
+    if (!a->dc_done || !a->dc2_done) {
+        np_toast(a, "复制失败", "请先生成 DC1 反编译候选与 DC2 候选源码",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    n = np_dc5_build_context(&a->dc_result, &a->dc2_result, req,
+                             a->dc5_ctx, sizeof a->dc5_ctx);
+    if (n <= 0 || !a->ui) {
+        np_toast(a, "复制失败", "上下文缓冲区不足", CUI_TONE_WARNING);
+        return;
+    }
+    cui_set_clipboard_text(a->ui, a->dc5_ctx);
+    np_toast(a, "已复制 DC5 验证上下文",
+             "交给隔离注入器执行 V0–V3，回填结果后粘贴回来", CUI_TONE_INFO);
+}
+
+/* DC5: 用剪贴板中注入器回填的分级结果做 fail-closed 决策。 */
+static void np_dc5_verify_ui(notepad *a, np_doc *d)
+{
+    np_dc5_check_t checks[8];            /* 最多 V0–V3 四级，留余量 */
+    np_dc5_status_t st;
+    np_deq_level_t req = (np_deq_level_t)a->dc5_required;
+    const char *text;
+    int n;
+    (void)d;
+    a->dc5_done = false;
+    a->dc5_md[0] = '\0';
+    if (req < NP_DEQ_V0_REASSEMBLY || req > NP_DEQ_V3_HUMAN) req = NP_DEQ_V2_BEHAVIOUR;
+    if (!a->dc_done || !a->dc2_done) {
+        np_toast(a, "验证失败", "请先生成 DC1 与 DC2 候选", CUI_TONE_WARNING);
+        return;
+    }
+    text = a->ui ? cui_get_clipboard_text(a->ui) : NULL;
+    if (!text || !text[0]) {
+        np_toast(a, "验证失败", "剪贴板为空或读取失败", CUI_TONE_WARNING);
+        return;
+    }
+    snprintf(a->dc5_input, sizeof a->dc5_input, "%s", text);
+    n = np_dc5_parse_results(a->dc5_input, checks, 8);
+    if (n <= 0) {
+        np_toast(a, "验证失败", "无有效回填行（格式 V0:PASS:说明）", CUI_TONE_WARNING);
+        return;
+    }
+    /* UI 层不内置 golden 样本：np_deq 将永不标 EQUIVALENT（诚实边界）。
+     * 需要「等价候选」时须由注入器提供 golden 并走 API 路径。 */
+    st = np_dc5_verify(&a->dc_result, &a->dc2_result, req, checks, n,
+                       NULL, NULL, 0, "", &a->dc5_result);
+    if (st != NP_DC5_OK) {
+        np_toast(a, "验证失败", np_dc5_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc5_render(&a->dc5_result, a->dc5_md, sizeof a->dc5_md) < 0)
+        a->dc5_md[0] = '\0';
+    a->dc5_done = true;
+    np_toast(a, "DC5 验证完成",
+             a->dc5_result.deq.verdict == NP_DEQ_EQUIVALENT ? "等价候选" :
+             (a->dc5_result.deq.untrustworthy ? "不可信（差异未解释）" : "未验证候选"),
+             CUI_TONE_INFO);
+}
+
+/* DC8 审查时钟：注入本地墙上时钟字符串（审计 provenance 用）。 */
+static void np_dc8_clock(char *buf, size_t cap, void *user)
+{
+    time_t t;
+    struct tm tm;
+    (void)user;
+    t = time(NULL);
+    if (!t || !localtime_s(&tm, &t))
+        snprintf(buf, cap, "unknown");
+    else
+        snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02d",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                 tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/* DC8: 把当前 DC2 候选打开为「生成文档」（只读审查会话）。
+ * DC5 状态据实注入：dc5_done 时标其级别，否则「未验证候选」。 */
+static void np_dc8_open_ui(notepad *a, np_doc *d)
+{
+    bool dc5v = false;
+    const char *level = NULL;
+    (void)d;
+    if (!a->dc_done || !a->dc2_done) {
+        np_toast(a, "无法打开审查文档", "请先生成 DC1 与 DC2 候选", CUI_TONE_WARNING);
+        return;
+    }
+    if (a->dc5_done) {
+        dc5v = (a->dc5_result.deq.verdict == NP_DEQ_EQUIVALENT);
+        level = np_deq_level_name(a->dc5_result.deq.achieved_level);
+    }
+    np_dc8_init(&a->dc8_session, a->dc2_result.source[0] ?
+                a->dc2_result.source : "candidate.bin", np_dc8_clock, NULL);
+    /* UI 层不追踪字节缓冲 revision，传 0；API 调用方应传真实 base_revision
+     * 作为 Patch Job 基线。 */
+    if (np_dc8_add_candidate(&a->dc8_session, &a->dc2_result, dc5v,
+                             dc5v ? level : NULL, 0,
+                             np_dc8_clock, NULL) != NP_DC8_OK) {
+        np_toast(a, "打开失败", "候选加入审查会话失败", CUI_TONE_WARNING);
+        return;
+    }
+    a->dc8_sel = 0;
+    a->dc8_show_guidance = false;
+    if (np_dc8_render(&a->dc8_session, a->dc8_md, sizeof a->dc8_md) < 0)
+        a->dc8_md[0] = '\0';
+    a->dc8_opened = true;
+    np_toast(a, "已打开生成文档", "默认只读 · 带 provenance · 逐函数确认后才可另存",
+             CUI_TONE_INFO);
+}
+
+/* DC8: 对选中候选确认/拒绝（note 由剪贴板提供，可为空）。 */
+static void np_dc8_mark_ui(notepad *a, np_dc8_review_state_t state)
+{
+    const char *note;
+    char notebuf[256];
+    const np_dc8_candidate_t *c;
+    if (!a->dc8_opened || a->dc8_sel < 0 ||
+        a->dc8_sel >= a->dc8_session.ncands) return;
+    note = a->ui ? cui_get_clipboard_text(a->ui) : NULL;
+    if (note && note[0]) snprintf(notebuf, sizeof notebuf, "%s", note);
+    else notebuf[0] = '\0';
+    c = &a->dc8_session.cands[a->dc8_sel];
+    if (np_dc8_mark(&a->dc8_session, c->func_name, state, notebuf,
+                    np_dc8_clock, NULL) != NP_DC8_OK) {
+        np_toast(a, "审查操作失败", "状态不允许（已另存为源码后不可再改）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc8_render(&a->dc8_session, a->dc8_md, sizeof a->dc8_md) < 0)
+        a->dc8_md[0] = '\0';
+    np_toast(a, "已记录审查", np_dc8_review_state_name(state), CUI_TONE_INFO);
+}
+
+/* DC8: 显式「另存为源码」——仅全部确认才进入文本轨。 */
+static void np_dc8_promote_ui(notepad *a)
+{
+    char text[NP_DC8_MAX_OUT];
+    np_dc8_status_t st = np_dc8_promote(&a->dc8_session, text, sizeof text,
+                                        np_dc8_clock, NULL);
+    if (st != NP_DC8_OK) {
+        np_toast(a, "另存为源码失败", np_dc8_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    if (a->ui) cui_set_clipboard_text(a->ui, text);
+    if (np_dc8_render(&a->dc8_session, a->dc8_md, sizeof a->dc8_md) < 0)
+        a->dc8_md[0] = '\0';
+    np_toast(a, "已另存为源码", "候选源码已复制到剪贴板 · 文本轨 · 候选·待确认",
+             CUI_TONE_INFO);
+}
+
+/* DC8: 尝试回写二进制 → 一律拦截并显示 Patch Job 引导。 */
+static void np_dc8_writeback_ui(notepad *a)
+{
+    (void)np_dc8_request_binary_write(&a->dc8_session, 0,
+                                      a->dc8_guidance, sizeof a->dc8_guidance,
+                                      np_dc8_clock, NULL);
+    a->dc8_show_guidance = true;
+    if (np_dc8_render(&a->dc8_session, a->dc8_md, sizeof a->dc8_md) < 0)
+        a->dc8_md[0] = '\0';
+    np_toast(a, "写回被拦截", "必须新建 A3 Patch Job（见下方引导）", CUI_TONE_WARNING);
 }
 
 /* R3 CFG 子视图：函数表 + 基本块/边摘要 + Mermaid 图 + offset 回跳。 */
@@ -10212,6 +10916,233 @@ static void np_cfg_panel(cui_ctx *ui, notepad *a, np_doc *d)
                             if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, off);
                             np_toast(a, "已跳到伪代码对应 offset", lbl, CUI_TONE_INFO);
                         }
+                    }
+                }
+            }
+        }
+        /* DC2: 函数级候选源码（内置签名模板 / 剪贴板导入 AI 输出） */
+        if (a->dc_done) {
+            cui_separator(ui);
+            cui_text(ui, "候选源码（DC2 · 选语言后生成，逐行 offset 映射）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            {
+                static const char *langs[] = { "C", "C++", "Rust", "伪代码" };
+                int lv = a->dc2_lang;
+                if (cui_tabs(ui, "dc2-lang", langs, 4, &lv)) {
+                    a->dc2_lang = lv;
+                    a->dc2_done = false;   /* 语言变了，旧候选失效 */
+                }
+            }
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "生成候选源码", .size = CUI_SIZE_SM)) {
+                    np_dc2_generate_ui(a, d);
+                    np_toast(a, a->dc2_done ? "候选源码已生成" : "生成失败",
+                             a->dc2_status,
+                             a->dc2_done ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                }
+                if (cui_button(ui, "复制 AI 上下文", .size = CUI_SIZE_SM)) {
+                    int n = np_dc2_build_context(&a->dc_result, &a->cfg,
+                                                 a->dc2_ctx, sizeof a->dc2_ctx);
+                    if (n > 0 && a->ui) {
+                        cui_set_clipboard_text(a->ui, a->dc2_ctx);
+                        np_toast(a, "已复制 AI 上下文",
+                                 "粘贴到 AI 工作台生成候选源码", CUI_TONE_INFO);
+                    } else {
+                        np_toast(a, "复制失败", "上下文缓冲区不足", CUI_TONE_WARNING);
+                    }
+                }
+                if (cui_button(ui, "粘贴 AI 源码", .size = CUI_SIZE_SM)) {
+                    np_dc2_import_ui(a, d);
+                    np_toast(a, a->dc2_done ? "AI 源码已导入" : "导入失败",
+                             a->dc2_status,
+                             a->dc2_done ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                }
+            }
+            if (a->dc2_done) {
+                cui_text(ui, a->dc2_status, .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+                if (a->dc2_md[0])
+                    cui_text(ui, a->dc2_md, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "复制候选源码", .size = CUI_SIZE_SM)) {
+                        if (a->ui) cui_set_clipboard_text(a->ui, a->dc2_md);
+                        np_toast(a, "已复制候选源码",
+                                 "候选·待确认，未覆盖原文件", CUI_TONE_INFO);
+                    }
+                    if (cui_button(ui, "复制 code", .size = CUI_SIZE_SM)) {
+                        if (a->ui) cui_set_clipboard_text(a->ui, a->dc2_result.code);
+                        np_toast(a, "已复制完整源码", "含 provenance 头", CUI_TONE_INFO);
+                    }
+                }
+                /* 前 8 行 offset 回跳：候选源码 ↔ Hex 双向核验 */
+                {
+                    int j, lim = a->dc2_result.nlines < 8 ? a->dc2_result.nlines : 8;
+                    for (j = 0; j < lim; j++) {
+                        const np_dc2_line_t *ln = &a->dc2_result.lines[j];
+                        char lbl[48];
+                        if (ln->offset == (size_t)-1)
+                            snprintf(lbl, sizeof lbl, "L%d n/a", ln->line_no);
+                        else
+                            snprintf(lbl, sizeof lbl, "L%d 0x%llx", ln->line_no,
+                                     (unsigned long long)ln->offset);
+                        if (cui_button(ui, lbl, .size = CUI_SIZE_SM)) {
+                            size_t off = np_dc2_offset_for_line(&a->dc2_result,
+                                                                 ln->line_no);
+                            if (off != (size_t)-1) {
+                                d->hexsel.cursor = off;
+                                d->hexsel.start = off;
+                                d->hexsel.length = 1;
+                                if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, off);
+                                np_toast(a, "已跳到候选源码对应 offset", lbl,
+                                         CUI_TONE_INFO);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        /* DC3/DC4: 类型签名推断 + 控制流高级结构（候选·待确认，只读） */
+        if (a->cfg.nfuncs > 0) {
+            cui_separator(ui);
+            cui_text(ui, "类型与控制流还原（DC3 类型签名 · DC4 高级结构，候选·待确认）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "推断类型签名 (DC3)", .size = CUI_SIZE_SM)) {
+                    np_dc3_infer_ui(a, d);
+                    np_toast(a, a->dc3_done ? "类型推断完成" : "类型推断失败",
+                             a->dc3_done ? "候选·待确认，未写入符号表" : "见提示",
+                             a->dc3_done ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                }
+                if (cui_button(ui, "还原控制流 (DC4)", .size = CUI_SIZE_SM)) {
+                    np_dc4_restore_ui(a, d);
+                    np_toast(a, a->dc4_done ? "控制流还原完成" : "控制流还原失败",
+                             a->dc4_done ? "候选·待确认，可回跳基本块" : "见提示",
+                             a->dc4_done ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                }
+            }
+            if (a->dc3_done && a->dc3_md[0]) {
+                cui_text(ui, a->dc3_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+                if (cui_button(ui, "复制类型推断", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->dc3_md);
+                    np_toast(a, "已复制类型推断", "候选·待确认，未写入符号表",
+                             CUI_TONE_INFO);
+                }
+            }
+            if (a->dc4_done && a->dc4_md[0]) {
+                cui_text(ui, a->dc4_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+                /* 前 8 个结构头回跳：高级结构 ↔ Hex 双向核验 */
+                {
+                    int j, lim = a->dc4_result.nstructs < 8 ? a->dc4_result.nstructs : 8;
+                    for (j = 0; j < lim; j++) {
+                        const np_dc4_struct_t *s = &a->dc4_result.structs[j];
+                        char lbl[64];
+                        if (s->head.offset == (size_t)-1)
+                            snprintf(lbl, sizeof lbl, "%s n/a", np_dc4_struct_kind_name(s->kind));
+                        else
+                            snprintf(lbl, sizeof lbl, "%s 0x%llx",
+                                     np_dc4_struct_kind_name(s->kind),
+                                     (unsigned long long)s->head.offset);
+                        if (cui_button(ui, lbl, .size = CUI_SIZE_SM)) {
+                            if (s->head.offset != (size_t)-1) {
+                                d->hexsel.cursor = s->head.offset;
+                                d->hexsel.start = s->head.offset;
+                                d->hexsel.length = 1;
+                                if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, s->head.offset);
+                                np_toast(a, "已跳到结构头 offset", lbl, CUI_TONE_INFO);
+                            }
+                        }
+                    }
+                }
+                if (cui_button(ui, "复制控制流结构", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->dc4_md);
+                    np_toast(a, "已复制控制流结构", "候选·待确认，未经 DC5 验证",
+                             CUI_TONE_INFO);
+                }
+            }
+        }
+        /* DC5: V0–V3 分级等价验证（候选·未验证，fail-closed，硬门禁） */
+        if (a->dc_done && a->dc2_done) {
+            cui_separator(ui);
+            cui_text(ui, "分级等价验证（DC5 · V0–V3 · 结果级别不是二元通过）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            {
+                static const char *levels[] = { "V0 重汇编", "V1 重编译", "V2 行为差分", "V3 人工审查" };
+                int lv = a->dc5_required;
+                if (lv < 0 || lv > 3) lv = 2;
+                if (cui_tabs(ui, "dc5-level", levels, 4, &lv)) a->dc5_required = lv;
+            }
+            cui_text(ui, "流程：复制上下文 → 隔离注入器执行 V0–V3 → 回填 V0:PASS:说明 逐行 → 粘贴验证。本编辑器不执行样本、不标等价。",
+                     .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "复制验证上下文", .size = CUI_SIZE_SM))
+                    np_dc5_copy_context_ui(a, d);
+                if (cui_button(ui, "粘贴回填并验证", .size = CUI_SIZE_SM))
+                    np_dc5_verify_ui(a, d);
+            }
+            if (a->dc5_done && a->dc5_md[0]) {
+                cui_text(ui, a->dc5_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+                if (cui_button(ui, "复制验证报告", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->dc5_md);
+                    np_toast(a, "已复制验证报告", "候选·未验证，未经 golden 不得标等价",
+                             CUI_TONE_INFO);
+                }
+            }
+        }
+        /* DC8: 候选源码审查与生命周期（只读生成文档 → 逐函数确认 → 另存） */
+        if (a->dc_done && a->dc2_done) {
+            cui_separator(ui);
+            cui_text(ui, "DC8 候选源码审查（生成文档 · 默认只读 · 逐函数确认）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            if (!a->dc8_opened) {
+                if (cui_button(ui, "打开为生成文档", .size = CUI_SIZE_SM))
+                    np_dc8_open_ui(a, d);
+                cui_text(ui, "打开后逐函数确认/拒绝；全部确认才可「另存为源码」进入文本轨；回写二进制必须新建 Patch Job。",
+                         .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            } else {
+                /* 候选函数选择（固定容量指针数组，避免动态分配） */
+                if (a->dc8_session.ncands > 0) {
+                    const char *names[NP_DC8_MAX_FUNCS];
+                    int i;
+                    for (i = 0; i < a->dc8_session.ncands; i++)
+                        names[i] = a->dc8_session.cands[i].func_name;
+                    cui_tabs(ui, "dc8-func", names, a->dc8_session.ncands,
+                             &a->dc8_sel);
+                }
+                /* 逐函数确认/拒绝（剪贴板可作为审查 NOTE） */
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "确认该函数", .size = CUI_SIZE_SM))
+                        np_dc8_mark_ui(a, NP_DC8_CONFIRMED);
+                    if (cui_button(ui, "拒绝该函数", .size = CUI_SIZE_SM))
+                        np_dc8_mark_ui(a, NP_DC8_REJECTED);
+                }
+                /* 另存为源码 / 回写拦截 */
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "另存为源码（进入文本轨）", .size = CUI_SIZE_SM))
+                        np_dc8_promote_ui(a);
+                    if (cui_button(ui, "尝试回写二进制", .size = CUI_SIZE_SM))
+                        np_dc8_writeback_ui(a);
+                }
+                if (np_dc8_all_confirmed(&a->dc8_session))
+                    cui_text(ui, "已全部确认：可另存为源码。仍为候选·待确认，等价性以 DC5 为准。",
+                             .size = 10, .nowrap = false, .color = CUI_COLOR_ACCENT);
+                else
+                    cui_text(ui, "尚未全部确认：另存为源码被门禁拒绝。",
+                             .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+                if (a->dc8_show_guidance && a->dc8_guidance[0]) {
+                    cui_text(ui, a->dc8_guidance, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_WARNING);
+                }
+                if (a->dc8_md[0]) {
+                    cui_text(ui, a->dc8_md, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    if (cui_button(ui, "复制审查报告", .size = CUI_SIZE_SM)) {
+                        if (a->ui) cui_set_clipboard_text(a->ui, a->dc8_md);
+                        np_toast(a, "已复制审查报告", "候选·待确认，写回须新建 Patch Job",
+                                 CUI_TONE_INFO);
                     }
                 }
             }
@@ -10394,6 +11325,15 @@ static void np_hex_pane(cui_ctx *ui, notepad *a, np_doc *d) {
                            .size = CUI_SIZE_SM, .icon = CUI_ICON_CODE,
                            .tooltip = "本地把选区字节解释为多类型候选（只读，字段芯片可跳 hex）"))
                 a->show_byteinspect = !a->show_byteinspect;
+            if (cui_button(ui, "文本↔Hex 联动…", .size = CUI_SIZE_SM,
+                           .icon = CUI_ICON_SPARKLES,
+                           .tooltip = "H5：Hex 选字节→解释/翻译，文本选区→定位字节；默认只发选区（只读）")) {
+                a->dlg_texthex = true;
+                a->th_dir = NP_TH_HEX_TO_TEXT;
+                a->th_task = NP_TH_TASK_EXPLAIN;
+                a->th_md[0] = '\0';
+                memset(&a->th_result, 0, sizeof a->th_result);
+            }
             if (cui_button(ui, "字节 Diff…", .size = CUI_SIZE_SM,
                            .icon = CUI_ICON_GIT_BRANCH,
                            .tooltip = "选择对照版本，与当前字节做偏移对齐 Diff 并送入 B3 逐块审查"))

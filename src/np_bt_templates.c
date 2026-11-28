@@ -2,51 +2,6 @@
 #include "np_bt_templates.h"
 #include <stddef.h>
 
-static const char bt_src_bmp[586];
-static const char bt_src_elf32[1310];
-static const char bt_src_elf64[424];
-static const char bt_src_flac[793];
-static const char bt_src_gif[2451];
-static const char bt_src_gzip[1054];
-static const char bt_src_ico[660];
-static const char bt_src_jpeg[1009];
-static const char bt_src_midi[738];
-static const char bt_src_mp3[1115];
-static const char bt_src_ogg[1018];
-static const char bt_src_pcap[983];
-static const char bt_src_pe32[1861];
-static const char bt_src_png[365];
-static const char bt_src_sqlite[1018];
-static const char bt_src_tiff[920];
-static const char bt_src_wasm[973];
-static const char bt_src_wav[491];
-static const char bt_src_webp[692];
-static const char bt_src_zip[598];
-
-const np_bt_builtin np_bt_builtins[] = {
-    { "bmp", "BMP", bt_src_bmp },
-    { "elf32", "ELF32", bt_src_elf32 },
-    { "elf64", "ELF64", bt_src_elf64 },
-    { "flac", "FLAC", bt_src_flac },
-    { "gif", "GIF", bt_src_gif },
-    { "gzip", "GZIP", bt_src_gzip },
-    { "ico", "ICO", bt_src_ico },
-    { "jpeg", "JPEG", bt_src_jpeg },
-    { "midi", "MIDI", bt_src_midi },
-    { "mp3", "MP3", bt_src_mp3 },
-    { "ogg", "OGG", bt_src_ogg },
-    { "pcap", "PCAP", bt_src_pcap },
-    { "pe32", "PE32", bt_src_pe32 },
-    { "png", "PNG", bt_src_png },
-    { "sqlite", "SQLITE", bt_src_sqlite },
-    { "tiff", "TIFF", bt_src_tiff },
-    { "wasm", "WASM", bt_src_wasm },
-    { "wav", "WAV", bt_src_wav },
-    { "webp", "WEBP", bt_src_webp },
-    { "zip", "ZIP", bt_src_zip },
-    { NULL, NULL, NULL }
-};
-
 static const char bt_src_bmp[586] =
     "// BMP bitmap (little endian, Windows BITMAPINFOHEADER)\nLittleEndian();\nstruct BMP {\n    char   magic[2];       // \"BM\"\n    uint32 file_size;\n    ushort reserved1;\n    ushort reserved2;\n    uint32 pixel_offset;\n    uint32 header_size;    // 40 for BITMAPINFOHEADER\n    int32  width;\n    int32  height;\n    ushort planes;\n    ushort bpp;\n    uint32 compression;\n    uint32 image_size;\n    int32  xppm;\n    int32  yppm;\n    uint32 colors_used;\n    uint32 colors_important;\n};\nBMP bmp;\nif (FTell() < FSize()) {\n    FSeek(bmp.pixel_offset);\n    ubyte pixels[FSize() - bmp.pixel_offset];\n}\n";
 
@@ -107,3 +62,26 @@ static const char bt_src_webp[692] =
 static const char bt_src_zip[598] =
     "// ZIP archive: local file headers\nLittleEndian();\nstruct LocalHeader {\n    uint32 signature;      // 0x04034B50\n    ushort version;\n    ushort flags;\n    ushort method;\n    ushort modtime;\n    ushort moddate;\n    uint32 crc32;\n    uint32 compressed;\n    uint32 uncompressed;\n    ushort name_len;\n    ushort extra_len;\n    char   name[name_len];\n    ubyte  extra[extra_len];\n    ubyte  payload[compressed];\n};\nuint32 files = 0;\nwhile (!FEof()) {\n    if (FTell() >= FSize()) break;\n    if (FTell() + 30 > FSize()) break;\n    LocalHeader entry;\n    files = files + 1;\n    if (files >= 128) break;\n}\n";
 
+const np_bt_builtin np_bt_builtins[] = {
+    { "bmp", "BMP", bt_src_bmp },
+    { "elf32", "ELF32", bt_src_elf32 },
+    { "elf64", "ELF64", bt_src_elf64 },
+    { "flac", "FLAC", bt_src_flac },
+    { "gif", "GIF", bt_src_gif },
+    { "gzip", "GZIP", bt_src_gzip },
+    { "ico", "ICO", bt_src_ico },
+    { "jpeg", "JPEG", bt_src_jpeg },
+    { "midi", "MIDI", bt_src_midi },
+    { "mp3", "MP3", bt_src_mp3 },
+    { "ogg", "OGG", bt_src_ogg },
+    { "pcap", "PCAP", bt_src_pcap },
+    { "pe32", "PE32", bt_src_pe32 },
+    { "png", "PNG", bt_src_png },
+    { "sqlite", "SQLITE", bt_src_sqlite },
+    { "tiff", "TIFF", bt_src_tiff },
+    { "wasm", "WASM", bt_src_wasm },
+    { "wav", "WAV", bt_src_wav },
+    { "webp", "WEBP", bt_src_webp },
+    { "zip", "ZIP", bt_src_zip },
+    { NULL, NULL, NULL }
+};

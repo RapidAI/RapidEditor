@@ -23,19 +23,25 @@ extern "C" {
 #include <stdbool.h>
 #include <stdint.h>
 
-/* DC5 levels, in increasing evidential strength. */
+/* DC5 levels, in increasing evidential strength.
+ * 诚实边界（复审版蓝图 L869）：只有 V0/V1/V2 通过才可标对应级别的「等价候选」；
+ * V3 人工审查<b>只能标「未验证候选」</b>，即使审查通过也不构成等价证据。
+ * NP_DEQ_LEVEL_NONE 用作「未达到任何级别」哨兵（fail-closed 早退时）。 */
 typedef enum {
     NP_DEQ_V0_REASSEMBLY = 0,   /* re-assemble candidate -> byte compare */
     NP_DEQ_V1_RECOMPILE,        /* recompile candidate -> instruction/CFG compare */
     NP_DEQ_V2_BEHAVIOUR,        /* isolated emulation -> differential behaviour */
-    NP_DEQ_V3_HUMAN            /* human review + recorded known gaps */
+    NP_DEQ_V3_HUMAN,            /* human review + recorded known gaps (非等价证据) */
+    NP_DEQ_LEVEL_NONE = -1      /* 未达到任何级别（哨兵） */
 } np_deq_level_t;
 
 #define NP_DEQ_LEVEL_COUNT 4
 
 const char *np_deq_level_name(np_deq_level_t l);
 
-/* Verdict. Only EQUIVALENT may be presented as "equivalent". */
+/* Verdict. Only EQUIVALENT may be presented as "equivalent".
+ * 注意：V3 人工审查通过时 verdict 仍为 UNVERIFIED（未验证候选），
+ * 因为人工审查不构成等价证据（蓝图 L869）。 */
 typedef enum {
     NP_DEQ_UNVERIFIED = 0,
     NP_DEQ_NOT_EQUIVALENT,
@@ -84,6 +90,7 @@ typedef struct {
     size_t           nchecks;
     char             known_gaps[512];   /* recorded gaps / caveats */
     bool             golden_matched;    /* pin against golden sample set */
+    bool             untrustworthy;     /* true: 差异未解释 → 标「不可信」(蓝图 L861) */
 } np_deq_result_t;
 
 /* Run V0..required_level in order via the injected checker. A level fails =>

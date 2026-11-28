@@ -64,7 +64,7 @@ find_package(Threads REQUIRED)
 set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_updater.c src/np_latex_templates.c src/np_zip.c
                src/np_net.c src/np_tinytex.c src/np_templates_online.c
-               src/np_synctex.c src/np_bt.c src/np_bt_templates.c
+               src/np_synctex.c src/np_bt.c src/np_bt_templates.c src/np_btgen.c src/np_texthex.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
@@ -95,6 +95,16 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_gapdetect.c
                # DC1 本地反编译后端桥接（内置启发式 + 注入外部后端，只读）
                src/np_decomp.c
+               # DC2 AI 函数级高级源码生成（内置签名模板 + 注入 AI 后端，只读）
+               src/np_dc2.c
+               # DC3 类型与函数签名推断（文本启发式 + 证据/置信度，只读，不写符号表）
+               src/np_dc3.c
+               # DC4 控制流高级结构还原（CFG 模式识别 + 回跳锚点，只读）
+               src/np_dc4.c
+               # DC5 V0–V3 分级等价验证门面（复用 np_deq，fail-closed，只读）
+               src/np_dc5.c
+               # DC8 候选源码审查与生命周期（只读审查会话，写回必须 Patch Job）
+               src/np_dc8.c
                # H7 字节 Diff Review（模型无 CUI）
                src/np_bytediff.c
                # X9 SearchProfile 可配置知识搜索接口（模型无 CUI）
