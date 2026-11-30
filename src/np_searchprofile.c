@@ -605,12 +605,13 @@ np_sp_status_t np_sp_recall_http(const np_sp_profile_t *p, const char *query,
                 pos = oe;
                 ++total;
                 if (kind == 1 && kept < out_cap) {
-                    char t[NP_SP_TITLE_CAP], u[NP_SP_URL_CAP], s[NP_SP_SNIPPET_CAP];
-                    t[0]=u[0]=s[0]=0;
+                    char t[NP_SP_TITLE_CAP], urlbuf[NP_SP_URL_CAP], s[NP_SP_SNIPPET_CAP];
+                    t[0]=urlbuf[0]=s[0]=0;
                     np_sp_json_string(resp, os, oe - os, p->field_title, t, sizeof t);
-                    np_sp_json_string(resp, os, oe - os, p->field_url, u, sizeof u);
+                    np_sp_json_string(resp, os, oe - os, p->field_url,
+                                      urlbuf, sizeof urlbuf);
                     np_sp_json_string(resp, os, oe - os, p->field_snippet, s, sizeof s);
-                    hit_fill(&out[kept++], p, t, u, s);
+                    hit_fill(&out[kept++], p, t, urlbuf, s);
                 }
                 pos = (size_t)(skip_space(resp + pos, resp + as + al) - resp);
                 if (pos < as + al && resp[pos] == ',') ++pos;

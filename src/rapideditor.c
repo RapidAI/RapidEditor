@@ -82,6 +82,7 @@
 #include "np_collab.h"         /* D3: 协作评审（评审线程锚定 revision+指纹，可共享评审包） */
 #include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
+#include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -968,6 +969,17 @@ typedef struct notepad {
     char sp_test_query[128];            /* 本地召回测试词 */
     char sp_test_result[512];           /* 测试输出（脱敏后） */
     bool sp_test_done;
+    /* X3: Skill/MCP 自动搜索与安装（搜索源路由补齐） */
+    bool dlg_x3search;
+    char x3_task[200];
+    char x3_failure[200];
+    np_x3_sources_t x3_sources;          /* ~10KB：源表 */
+    np_skill_search_hit_t x3_hits[NP_X3_HITS_MAX];
+    int  x3_nhits, x3_sel;
+    np_x3_audit_t x3_audit;
+    char x3_audit_text[NP_X3_AUDIT_CAP];
+    char x3_dir[NP_PATH_CAP];            /* 本地已解压包目录 */
+    np_skill_store_t *x3_store;
     /* X11: 搜索正文防注入预览（不可信输入，清洗后展示） */
     char x11_preview[2048];
     bool x11_preview_done;
@@ -3844,6 +3856,7 @@ static void np_smart_paste_dialog(cui_ctx *ui, notepad *a) {
 }
 
 static void np_searchprof_dialog(notepad *a, cui_ctx *ui); /* X9: 定义在 np_config_path 之后 */
+static void np_x3search_dialog(notepad *a, cui_ctx *ui);   /* X3: 定义在 np_config_path 之后 */
 static void np_mcp_dialog(notepad *a, cui_ctx *ui);        /* X6: 定义在 np_config_path 之后 */
 static void np_kb_dialog(notepad *a, cui_ctx *ui);         /* X10: 定义在 np_mcp_dialog 之后 */
 static void np_ti_dialog(notepad *a, cui_ctx *ui);         /* T3/T4: 定义在 np_kb_dialog 之后 */
@@ -5168,6 +5181,7 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
     }
 
     np_searchprof_dialog(a, ui);   /* X9: 知识搜索源配置（只召回，不写） */
+    np_x3search_dialog(a, ui);     /* X3: Skill/MCP 搜索源路由 + 验包安装 */
     np_mcp_dialog(a, ui);          /* X6: MCP 工具服务器管理（发现/健康/不可信输出） */
     np_kb_dialog(a, ui);           /* X10: 知识索引与 Context Pack */
     np_featcard_dialog(a, ui);     /* F4: 特征卡（只读抽取，证据可回跳） */
@@ -8037,6 +8051,111 @@ static const char *np_mcp_ui_resolve(const char *auth_ref, void *user) {
         return getenv(auth_ref + 4);
     return NULL;
 }
+/* X3: 能力缺口 → 多源路由搜索 → 验包安装。搜索用 X9 已注入的传输回调，
+ * 下载后的本地目录由用户给出，验包/安装复用 np_skillmgr（不重复实现）。 */
+static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
+    if (!a->dlg_x3search) return;
+    cui_dialog(ui, "技能搜索与安装（X3）", &a->dlg_x3search,
+               .description = "补齐 X3 缺失的「搜索源路由」：由能力缺口生成查询，"
+                              "按优先级尝试内置/企业镜像源；无 sha256 或域名不在白名单的命中一律拒绝。"
+                              "本对话框不直接下载执行包——请自行下载解压到本地目录，"
+                              "再用命中的哈希交给 np_skillmgr 验包安装。内置源默认空白名单，不联网。",
+               .width = 820) {
+        char line[640];
+        cui_text(ui, "搜索源（点按启停；空白名单 = 永不请求）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        for (int i = 0; i < a->x3_sources.n; i++) {
+            const np_x3_source_t *s = &a->x3_sources.it[i];
+            snprintf(line, sizeof line, "%s · 优先级 %d · %s · 域名白名单 %s",
+                     s->name, s->priority, s->enabled ? "启用" : "停用",
+                     s->domain_allow[0] ? s->domain_allow : "(空)");
+            if (cui_button(ui, line, .size = CUI_SIZE_SM, .selected = s->enabled))
+                (void)np_x3_source_set_enabled(&a->x3_sources, s->name,
+                                               !s->enabled);
+        }
+        cui_separator(ui);
+        cui_input(ui, "x3-task", a->x3_task, sizeof a->x3_task,
+                  .label = "能力缺口 / 任务描述", .width = CUI_FILL);
+        cui_input(ui, "x3-failure", a->x3_failure, sizeof a->x3_failure,
+                  .label = "失败原因（缺什么工具）", .width = CUI_FILL);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "搜索候选", .size = CUI_SIZE_SM,
+                           .variant = CUI_BUTTON_PRIMARY)) {
+                np_gd_signal_t sig;
+                np_x3_status_t st;
+                memset(&sig, 0, sizeof sig);
+                snprintf(sig.task, sizeof sig.task, "%s", a->x3_task);
+                snprintf(sig.failure, sizeof sig.failure, "%s", a->x3_failure);
+                st = np_x3_search(&a->x3_sources, &sig,
+                                  np_sp_ui_fetch, np_sp_ui_resolve, a,
+                                  a->x3_hits, NP_X3_HITS_MAX, NULL,
+                                  &a->x3_audit);
+                a->x3_nhits = (st == NP_X3_OK) ? a->x3_audit.hits : 0;
+                a->x3_sel = -1;
+                (void)np_x3_audit_render(&a->x3_audit, a->x3_audit_text,
+                                         sizeof a->x3_audit_text);
+                np_toast(a, st == NP_X3_OK ? "候选已生成" : "搜索未完成",
+                         st == NP_X3_OK ? "候选·待确认：哈希与域名均已核验"
+                                        : np_x3_status_name(st),
+                         st == NP_X3_OK ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+            }
+            if (cui_button(ui, "清空结果", .size = CUI_SIZE_SM)) {
+                a->x3_nhits = 0; a->x3_sel = -1;
+                a->x3_audit_text[0] = '\0';
+                memset(&a->x3_audit, 0, sizeof a->x3_audit);
+            }
+        }
+        if (a->x3_audit_text[0]) {
+            cui_text(ui, a->x3_audit_text, .size = 10, .nowrap = false,
+                     .color = CUI_COLOR_TEXT_MUTED);
+        }
+        cui_separator(ui);
+        snprintf(line, sizeof line, "候选命中（%d）", a->x3_nhits);
+        cui_text(ui, line, .size = 11, .font = CUI_FONT_MEDIUM);
+        if (a->x3_nhits == 0) {
+            cui_text(ui, "暂无候选。填写任务描述后点「搜索候选」。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        } else {
+            if (a->x3_sel >= a->x3_nhits) a->x3_sel = -1;
+            for (int i = 0; i < a->x3_nhits; i++) {
+                const np_skill_search_hit_t *h = &a->x3_hits[i];
+                snprintf(line, sizeof line, "%d) %s [%s] score %.1f",
+                         i + 1, h->result_name, h->source, h->score);
+                if (cui_button(ui, line, .size = CUI_SIZE_SM,
+                               .selected = a->x3_sel == i))
+                    a->x3_sel = (a->x3_sel == i) ? -1 : i;
+                if (a->x3_sel == i) {
+                    snprintf(line, sizeof line, "来源：%s", h->result_url);
+                    cui_text(ui, line, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    snprintf(line, sizeof line, "SHA-256：%s", h->result_sha256);
+                    cui_text(ui, line, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                }
+            }
+        }
+        cui_separator(ui);
+        cui_input(ui, "x3-dir", a->x3_dir, sizeof a->x3_dir,
+                  .label = "已下载并解压的本地包目录", .width = CUI_FILL);
+        if (cui_button(ui, "验包并安装选中候选", .size = CUI_SIZE_SM)) {
+            if (a->x3_sel >= 0 && a->x3_sel < a->x3_nhits &&
+                a->x3_store && a->x3_dir[0]) {
+                const np_skill_search_hit_t *h = &a->x3_hits[a->x3_sel];
+                np_skill_t installed;
+                np_skill_status_t is = np_skill_install(a->x3_store, a->x3_dir,
+                    h->result_url, h->result_sha256, &installed);
+                np_toast(a, is == NP_SKILL_OK ? "安装成功" : "安装被拒",
+                         np_skill_status_name(is),
+                         is == NP_SKILL_OK ? CUI_TONE_SUCCESS
+                                           : CUI_TONE_WARNING);
+            } else {
+                np_toast(a, "未安装", "需选中候选、填写本地目录且技能库可用",
+                         CUI_TONE_WARNING);
+            }
+        }
+    }
+}
+
 static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
     if (!a->dlg_mcp) return;
     np_mcp_store_t *st = np_mcp_store_get(a);
@@ -9241,6 +9360,10 @@ static void np_config_load(notepad *a) {
                 (void)np_layout_cfg_save(&a->ly_cfg, a->ly_text,
                                          sizeof a->ly_text);
         }
+        else if (!strcmp(key, "x3src")) {
+            /* X3: 技能搜索源表；坏行 fail-closed：保留内存现状 */
+            (void)np_x3_sources_load(&a->x3_sources, val);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -9394,6 +9517,12 @@ static void np_config_save(notepad *a) {
         static char lybuf[NP_LAY_CFG_SAVE_CAP];
         if (np_layout_cfg_save(&a->ly_cfg, lybuf, sizeof lybuf) && lybuf[0])
             fprintf(f, "d4ly=%s\n", lybuf);
+    }
+    /* X3: 技能搜索源表（单行 4KB；独立 static 缓冲避栈） */
+    {
+        static char x3buf[NP_X3_SAVE_CAP];
+        if (np_x3_sources_save(&a->x3_sources, x3buf, sizeof x3buf) && x3buf[0])
+            fprintf(f, "x3src=%s\n", x3buf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -16613,6 +16742,8 @@ static void np_frame(cui_ctx *ui, void *user) {
                     a->dlg_maclaw = true;
                 if (cui_menu_item(ui, "知识搜索源（SearchProfile）…", .icon = CUI_ICON_SEARCH))
                     a->dlg_searchprof = true;
+                if (cui_menu_item(ui, "技能搜索与安装（X3）…", .icon = CUI_ICON_DOWNLOAD))
+                    a->dlg_x3search = true;
                 if (cui_menu_item(ui, "MCP 工具服务器…", .icon = CUI_ICON_SERVER))
                     a->dlg_mcp = true;
                 if (cui_menu_item(ui, "知识索引与 Context Pack…", .icon = CUI_ICON_SEARCH))
@@ -17577,6 +17708,17 @@ int main(int argc, char **argv) {
     g.ly_advice[0] = '\0';
     g.ly_view_w = 0;
     (void)np_layout_cfg_save(&g.ly_cfg, g.ly_text, sizeof g.ly_text);
+    /* X3: 搜索源表与技能库；内置源空白名单默认不联网 */
+    g.dlg_x3search = false;
+    g.x3_task[0] = '\0';
+    g.x3_failure[0] = '\0';
+    np_x3_sources_init(&g.x3_sources);
+    g.x3_nhits = 0;
+    g.x3_sel = -1;
+    g.x3_audit_text[0] = '\0';
+    g.x3_dir[0] = '\0';
+    memset(&g.x3_audit, 0, sizeof g.x3_audit);
+    g.x3_store = np_skill_store_open(NULL);
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;

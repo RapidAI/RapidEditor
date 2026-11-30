@@ -90,6 +90,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_multimodal.c
                # D4 自适应布局数据层（断点/面板预算/比例裁决，UI-free 纯 C99）
                src/np_layout.c
+               # X3 Skill/MCP 搜索源路由补齐（注入式 transport，缺口→查询→多源→命中）
+               src/np_skillsearch.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
