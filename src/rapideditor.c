@@ -78,6 +78,7 @@
 #include "np_c3act.h"          /* C3: 智能动作包（JSON 规则包导入/导出 + 适用性元数据） */
 #include "np_t9gate.h"         /* T9: 更新切换前黄金样本门禁 + 更新审计日志 */
 #include "np_c4timeline.h"     /* C4: 持久化 AI 时间线（revision+快照并列，可搜索可回滚） */
+#include "np_rag.h"           /* D2: 项目级 RAG 探索（本地内容索引+行级/偏移级双引用） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -744,6 +745,15 @@ typedef struct notepad {
     np_c4_timeline_t c4_tl;
     int  c4_sel;                        /* 列表选中索引（-1 = 无） */
     char c4_query[64];                  /* 搜索框 */
+    /* D2: 项目级 RAG 探索（S3 探索池，本地索引不持久化） */
+    bool show_rag;
+    bool rag_built;                     /* 当前 rag 索引是否已建好 */
+    int  rag_sel;                       /* 结果选中（-1 = 无） */
+    char rag_query[NP_RAG_MAX_QUERY];   /* 查询框 */
+    char rag_root[NP_RAG_PATH_CAP];     /* 项目根目录（可改） */
+    np_rag_index_t rag;                 /* ~3.5MB：notepad 全局避栈 */
+    np_rag_hit_t rag_hits[NP_RAG_MAX_RESULTS];
+    int  rag_nhits;
     float c1_ratio;                     /* 文档智能面板 workspace 份额 */
     int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
     np_c1_outline_t c1_outline;         /* MD 大纲 */
@@ -1187,6 +1197,7 @@ static void np_t8_save_ui(notepad *a);
 static void np_t8_load_ui(notepad *a);
 static void np_t8_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_capture(notepad *a, np_doc *d, const char *source,
                           const char *action);
 static void np_c1_scan_ui(notepad *a, np_doc *d);
@@ -13910,6 +13921,106 @@ static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
     }
 }
 
+/* ============================== D2: 项目级 RAG 探索 ======================== */
+static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
+    char line[320];
+    if (!a) return;
+    cui_scroll(ui, "np-rag-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_rag = false;
+            return;
+        }
+        cui_text(ui, "项目检索（D2 · RAG 探索 · 本地索引 · 行级+偏移级双引用）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "探索池能力：只在真实样本验证后转正。索引为内存态、"
+                     "不持久化；只读扫描白名单文本文件，排除 .git/build*/vendor 等。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+
+        /* 项目根 + 重建索引 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_input(ui, "rag-root", a->rag_root, sizeof a->rag_root,
+                      .label = "项目根");
+            if (cui_button(ui, a->rag_built ? "重建索引" : "建索引",
+                           .variant = CUI_BUTTON_PRIMARY)) {
+                np_rag_init(&a->rag, a->rag_root);
+                a->rag_built = np_rag_build(&a->rag);
+                a->rag_sel = -1;
+                a->rag_nhits = 0;
+                snprintf(line, sizeof line, "索引完成：%d 文件 · %d 块 · 跳过 %d%s%s",
+                         a->rag.nfiles, a->rag.nblocks, a->rag.nskipped,
+                         a->rag.error[0] ? " · " : "",
+                         a->rag.error[0] ? a->rag.error : "");
+                np_toast(a, "D2 RAG", line,
+                         a->rag.nfiles > 0 ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+            }
+        }
+        if (!a->rag_built) {
+            cui_text(ui, "尚未建索引。输入项目根后点击「建索引」（受 256 文件/"
+                         "2048 块/512KB 每文件上限约束，超出部分诚实跳过）。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            return;
+        }
+        snprintf(line, sizeof line, "已索引：%d 文件 · %d 块 · 跳过 %d · 根 %s",
+                 a->rag.nfiles, a->rag.nblocks, a->rag.nskipped, a->rag.root);
+        cui_text(ui, line, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+
+        /* 查询 + 检索 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_input(ui, "rag-query", a->rag_query, sizeof a->rag_query,
+                      .label = "查询");
+            if (cui_button(ui, "检索", .variant = CUI_BUTTON_PRIMARY)) {
+                a->rag_nhits = (int)np_rag_search(&a->rag, a->rag_query,
+                                                  a->rag_hits,
+                                                  NP_RAG_MAX_RESULTS);
+                a->rag_sel = a->rag_nhits > 0 ? 0 : -1;
+            }
+        }
+        if (a->rag_nhits == 0) {
+            cui_text(ui, a->rag_query[0] ? "无命中。" : "输入关键词后检索。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            return;
+        }
+        snprintf(line, sizeof line, "命中 %d 条（score 降序；词数×10 + 频次 + 路径×5）",
+                 a->rag_nhits);
+        cui_text(ui, line, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+
+        for (int i = 0; i < a->rag_nhits; i++) {
+            np_rag_hit_t *h = &a->rag_hits[i];
+            char refline[NP_RAG_PATH_CAP + 32], refbyte[NP_RAG_PATH_CAP + 32];
+            np_rag_ref_line(h, refline, sizeof refline);
+            np_rag_ref_byte(h, refbyte, sizeof refbyte);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, refline, .selected = a->rag_sel == i)) {
+                    a->rag_sel = i;
+                    /* 跳转：复用 B4 的 file:line 定位（已打开则选行，否则打开） */
+                    np_goto_tex_source(a, h->file, h->line_start);
+                }
+                if (cui_button(ui, "跳转", .size = CUI_SIZE_SM)) {
+                    np_goto_tex_source(a, h->file, h->line_start);
+                }
+                snprintf(line, sizeof line, "score %u", h->score);
+                cui_text(ui, line, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+            }
+            snprintf(line, sizeof line, "偏移级：%.100s · 行 %d–%d · %u 字节",
+                     refbyte, h->line_start, h->line_end,
+                     (unsigned)h->byte_len);
+            cui_text(ui, line, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+            snprintf(line, sizeof line, "｜ %.110s", h->snippet);
+            cui_text(ui, line, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+        }
+        if (a->rag_sel >= 0 && a->rag_sel < a->rag_nhits) {
+            np_rag_hit_t *h = &a->rag_hits[a->rag_sel];
+            snprintf(line, sizeof line,
+                     "选中 #%d：可将候选作为上下文喂给 AI（转正后接入 ctx 通道）。",
+                     a->rag_sel + 1);
+            cui_text(ui, line, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            if (d && d->len > 0 && strstr(h->file, np_base(d->path)) != NULL)
+                cui_text(ui, "（候选文件即当前文档）", .size = 10,
+                         .color = CUI_COLOR_TEXT_MUTED);
+        }
+    }
+}
+
 /* ============================== C1: 文档专属智能 =========================== */
 /* 按当前文档类型确定面板模式（打开时调用一次）。 */
 static void np_c1_scan_ui(notepad *a, np_doc *d)
@@ -16110,6 +16221,9 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "AI 时间线（C4）", .icon = CUI_ICON_HISTORY,
                                   .checked = a->show_c4))
                     a->show_c4 = !a->show_c4;
+                if (cui_menu_item(ui, "项目检索（D2 · RAG）", .icon = CUI_ICON_SEARCH,
+                                  .checked = a->show_rag))
+                    a->show_rag = !a->show_rag;
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -16643,6 +16757,20 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_c4_panel_dock(ui, a, d);
             }
+        } else if (a->show_rag) {
+            cui_split(ui, "np_rag_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_rag_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -16916,6 +17044,15 @@ int main(int argc, char **argv) {
     /* C4: AI 时间线初始化（检查点目录在首次记录时按需生成） */
     np_c4_init(&g.c4_tl);
     g.c4_sel = -1;
+    /* D2: RAG 探索默认不建索引（扫描耗时，点「重建索引」才跑）；根目录
+     * 默认当前工作目录，可改。 */
+    g.show_rag = false;
+    g.rag_built = false;
+    g.rag_sel = -1;
+    g.rag_nhits = 0;
+    snprintf(g.rag_query, sizeof g.rag_query, "");
+    snprintf(g.rag_root, sizeof g.rag_root, ".");
+    np_rag_init(&g.rag, ".");
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;
