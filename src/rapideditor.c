@@ -81,6 +81,7 @@
 #include "np_rag.h"           /* D2: 项目级 RAG 探索（本地内容索引+行级/偏移级双引用） */
 #include "np_collab.h"         /* D3: 协作评审（评审线程锚定 revision+指纹，可共享评审包） */
 #include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
+#include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -770,6 +771,13 @@ typedef struct notepad {
     char mm_note[256];                  /* 上下文卡备注 */
     char mm_card[NP_MM_CARD_CAP];       /* 上下文卡文本（4KB） */
     np_mm_list_t mm;                    /* 8 附件清单 */
+    /* D4: 自适应布局（S3 探索池，断点 + 面板预算裁决，只作建议） */
+    bool show_layout;
+    np_layout_cfg_t ly_cfg;
+    np_layout_plan_t ly_plan;
+    char ly_text[NP_LAY_CFG_SAVE_CAP];  /* 配置编辑框（5 段） */
+    char ly_advice[NP_LAY_PLAN_CAP];    /* 决策摘要 */
+    int  ly_view_w;                     /* 上次观测到的视口宽 */
     float c1_ratio;                     /* 文档智能面板 workspace 份额 */
     int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
     np_c1_outline_t c1_outline;         /* MD 大纲 */
@@ -1216,6 +1224,7 @@ static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_layout_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_capture(notepad *a, np_doc *d, const char *source,
                           const char *action);
 static void np_c1_scan_ui(notepad *a, np_doc *d);
@@ -9226,6 +9235,12 @@ static void np_config_load(notepad *a) {
             /* D1: 多模态附件清单；坏行 fail-closed：保留内存现状 */
             (void)np_mm_load(&a->mm, val);
         }
+        else if (!strcmp(key, "d4ly")) {
+            /* D4: 布局阈值；坏行 fail-closed：保留内存现状 */
+            if (np_layout_cfg_load(&a->ly_cfg, val))
+                (void)np_layout_cfg_save(&a->ly_cfg, a->ly_text,
+                                         sizeof a->ly_text);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -9373,6 +9388,12 @@ static void np_config_save(notepad *a) {
         static char mmbuf[NP_MM_SAVE_CAP];
         if (np_mm_save(&a->mm, mmbuf, sizeof mmbuf) && mmbuf[0])
             fprintf(f, "d1mm=%s\n", mmbuf);
+    }
+    /* D4: 布局阈值（单行 5 段；独立缓冲避免 np_cfg_one_line 复用坑） */
+    {
+        static char lybuf[NP_LAY_CFG_SAVE_CAP];
+        if (np_layout_cfg_save(&a->ly_cfg, lybuf, sizeof lybuf) && lybuf[0])
+            fprintf(f, "d4ly=%s\n", lybuf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -14314,6 +14335,141 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
     }
 }
 
+/* ============================== D4: 自适应布局（S3 探索池） ================= */
+/* 把当前 show_* 开关映射成面板位（优先级与 np_layout 面板表一致）。 */
+static unsigned np_layout_active_mask(const notepad *a)
+{
+    unsigned m = 0;
+    if (!a) return 0;
+    if (a->show_ai)         m |= NP_LAY_P_AI;
+    if (a->show_workbench)  m |= NP_LAY_P_WORKBENCH;
+    if (a->show_plan)       m |= NP_LAY_P_PLAN;
+    if (a->show_ooxml)      m |= NP_LAY_P_OOXML;
+    if (a->show_review)     m |= NP_LAY_P_REVIEW;
+    if (a->show_b4)         m |= NP_LAY_P_B4;
+    if (a->show_agent)      m |= NP_LAY_P_AGENT;
+    if (a->show_t8)         m |= NP_LAY_P_T8;
+    if (a->show_c1)         m |= NP_LAY_P_C1;
+    if (a->show_c4)         m |= NP_LAY_P_C4;
+    if (a->show_rag)        m |= NP_LAY_P_RAG;
+    if (a->show_collab)     m |= NP_LAY_P_COLLAB;
+    if (a->show_mm)         m |= NP_LAY_P_MM;
+    if (a->show_sidebar)    m |= NP_LAY_P_SIDEBAR;
+    return m;
+}
+
+static void np_layout_set_bit(notepad *a, unsigned bit, bool on)
+{
+    if (!a) return;
+    if (bit == NP_LAY_P_AI)         a->show_ai = on;
+    else if (bit == NP_LAY_P_WORKBENCH) a->show_workbench = on;
+    else if (bit == NP_LAY_P_PLAN)  a->show_plan = on;
+    else if (bit == NP_LAY_P_OOXML) a->show_ooxml = on;
+    else if (bit == NP_LAY_P_REVIEW) a->show_review = on;
+    else if (bit == NP_LAY_P_B4)    a->show_b4 = on;
+    else if (bit == NP_LAY_P_AGENT) a->show_agent = on;
+    else if (bit == NP_LAY_P_T8)    a->show_t8 = on;
+    else if (bit == NP_LAY_P_C1)    a->show_c1 = on;
+    else if (bit == NP_LAY_P_C4)    a->show_c4 = on;
+    else if (bit == NP_LAY_P_RAG)   a->show_rag = on;
+    else if (bit == NP_LAY_P_COLLAB) a->show_collab = on;
+    else if (bit == NP_LAY_P_MM)    a->show_mm = on;
+    else if (bit == NP_LAY_P_SIDEBAR) a->show_sidebar = on;
+}
+
+static void np_layout_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    char line[320];
+    cui_vec2 vp;
+    unsigned active;
+    int i;
+    (void)d;
+    if (!a || !ui) return;
+
+    vp = cui_viewport_size(ui);
+    a->ly_view_w = (vp.x > 0.0f && vp.x < 100000.0f) ? (int)vp.x : 0;
+    active = np_layout_active_mask(a);
+    if (np_layout_plan(&a->ly_cfg, a->ly_view_w, active, &a->ly_plan))
+        (void)np_layout_plan_render(&a->ly_plan, a->ly_advice,
+                                    sizeof a->ly_advice);
+    else
+        snprintf(a->ly_advice, sizeof a->ly_advice,
+                 "视口或配置非法：本次不裁决（保留上次规划）");
+
+    cui_scroll(ui, "np-ly-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_layout = false;
+            return;
+        }
+        cui_text(ui, "自适应布局（D4 · 探索池 · 只作建议）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "按实时视口宽度计算断点与 dock 预算，按既有互斥链优先级"
+                     "裁决该保留哪个面板；不会自动改动你的面板开关，"
+                     "需点「应用推荐」才生效。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+
+        snprintf(line, sizeof line, "实时视口：%d × %d px",
+                 a->ly_view_w, (int)vp.y);
+        cui_text(ui, line, .size = 11, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, a->ly_advice, .size = 11, .nowrap = false);
+
+        cui_separator(ui);
+        cui_text(ui, "阈值配置（compact|medium|sidebar|dock|auto）",
+                 .size = 11, .font = CUI_FONT_MEDIUM);
+        cui_input(ui, "ly-cfg", a->ly_text, sizeof a->ly_text,
+                  .width = CUI_FILL);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "载入配置", .size = CUI_SIZE_SM)) {
+                bool ok = np_layout_cfg_load(&a->ly_cfg, a->ly_text);
+                np_toast(a, ok ? "配置已载入" : "配置被拒绝",
+                         ok ? "候选·待确认：本次裁决已按新阈值重算"
+                            : "段数/取值/阈值递增关系非法，保留原配置",
+                         ok ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+            }
+            if (cui_button(ui, "写回编辑框", .size = CUI_SIZE_SM)) {
+                (void)np_layout_cfg_save(&a->ly_cfg, a->ly_text,
+                                         sizeof a->ly_text);
+            }
+            if (cui_button(ui, "应用推荐", .size = CUI_SIZE_SM,
+                           .variant = CUI_BUTTON_PRIMARY)) {
+                if (a->ly_view_w > 0) {
+                    for (i = 0; i < NP_LAY_PANEL_COUNT; i++) {
+                        unsigned bit = 1u << i;
+                        np_layout_set_bit(a, bit,
+                            (active & bit) && !(a->ly_plan.folded & bit));
+                    }
+                    np_toast(a, "推荐已应用",
+                             "仅折叠被裁决为放不下的面板；可见面板由既有互斥链决定",
+                             CUI_TONE_SUCCESS);
+                } else {
+                    np_toast(a, "未应用", "视口宽度非法，本次无有效规划",
+                             CUI_TONE_WARNING);
+                }
+            }
+        }
+
+        cui_separator(ui);
+        cui_text(ui, "面板优先级（点按可手动开关，裁决以此为准）",
+                 .size = 11, .font = CUI_FONT_MEDIUM);
+        for (i = 0; i < NP_LAY_PANEL_COUNT; i++) {
+            unsigned bit = 1u << i;
+            bool on = (active & bit) != 0;
+            const char *state = !on ? "关闭"
+                              : (a->ly_plan.visible & bit) ? "可见"
+                              : (a->ly_plan.folded & bit) ? "被折叠" : "已激活";
+            snprintf(line, sizeof line, "%2d) %-12s %s", i + 1,
+                     np_layout_panel_name(bit), state);
+            if (cui_button(ui, line, .size = CUI_SIZE_SM, .selected = on)) {
+                np_layout_set_bit(a, bit, !on);
+            }
+        }
+        cui_text(ui, "边界：数据层只算断点/预算/比例，不改 vendor/CUI；"
+                     "auto=1 仅作记录，自动应用需转正后再接。"
+                     "阈值单行持久化在 config.ini d4ly 键。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+    }
+}
+
 /* ============================== C1: 文档专属智能 =========================== */
 /* 按当前文档类型确定面板模式（打开时调用一次）。 */
 static void np_c1_scan_ui(notepad *a, np_doc *d)
@@ -16523,6 +16679,9 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "多模态上下文（D1）", .icon = CUI_ICON_IMAGE,
                                   .checked = a->show_mm))
                     a->show_mm = !a->show_mm;
+                if (cui_menu_item(ui, "布局自适应（D4）", .icon = CUI_ICON_GRID_3X3,
+                                  .checked = a->show_layout))
+                    a->show_layout = !a->show_layout;
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -17098,6 +17257,20 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_mm_panel_dock(ui, a, d);
             }
+        } else if (a->show_layout) {
+            cui_split(ui, "np_layout_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_layout_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -17394,6 +17567,16 @@ int main(int argc, char **argv) {
     g.mm_note[0] = '\0';
     g.mm_card[0] = '\0';
     np_mm_init(&g.mm);
+    /* D4: 布局自适应默认不显示；阈值取默认，配置编辑框写回默认值 */
+    g.show_layout = false;
+    np_layout_cfg_init(&g.ly_cfg);
+    memset(&g.ly_plan, 0, sizeof g.ly_plan);
+    g.ly_plan.rank = -1;
+    g.ly_plan.ratio = 1.0f;
+    g.ly_text[0] = '\0';
+    g.ly_advice[0] = '\0';
+    g.ly_view_w = 0;
+    (void)np_layout_cfg_save(&g.ly_cfg, g.ly_text, sizeof g.ly_text);
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;
