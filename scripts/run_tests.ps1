@@ -135,7 +135,8 @@ $tests = @(
     @{ name = "test_t9gate"; src = "scripts\test_t9gate.c"; link = @("src\np_t9gate.c","src\np_disasm.c","src\np_probe.c","src\np_ooxml.c","src\np_sqlite.c","src\np_deq.c","src\np_integrity.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" },
     @{ name = "test_c4timeline"; src = "scripts\test_c4timeline.c"; link = @("src\np_c4timeline.c","src\np_integrity.c"); runIn = "repo" }
     @{ name = "test_rag"; src = "scripts\test_rag.c"; link = @("src\np_rag.c"); runIn = "repo" },
-    @{ name = "test_collab"; src = "scripts\test_collab.c"; link = @("src\np_collab.c","src\np_integrity.c"); runIn = "repo" }
+    @{ name = "test_collab"; src = "scripts\test_collab.c"; link = @("src\np_collab.c","src\np_integrity.c"); runIn = "repo" },
+    @{ name = "test_multimodal"; src = "scripts\test_multimodal.c"; link = @("src\np_multimodal.c","src\np_integrity.c"); runIn = "repo" }
 )
 
 $fail = 0

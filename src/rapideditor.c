@@ -80,6 +80,7 @@
 #include "np_c4timeline.h"     /* C4: 持久化 AI 时间线（revision+快照并列，可搜索可回滚） */
 #include "np_rag.h"           /* D2: 项目级 RAG 探索（本地内容索引+行级/偏移级双引用） */
 #include "np_collab.h"         /* D3: 协作评审（评审线程锚定 revision+指纹，可共享评审包） */
+#include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -762,6 +763,13 @@ typedef struct notepad {
     char cl_body[NP_COLLAB_BODY_CAP];
     char cl_query[64];                  /* 搜索框 */
     np_collab_list_t cl;                /* ~17KB：评审线程列表（newest-first） */
+    /* D1: 多模态上下文基础（S3 探索池，图像元数据与来源打包） */
+    bool show_mm;
+    int  mm_sel;                        /* 附件选中（-1 = 无） */
+    char mm_path[NP_PATH_CAP];          /* 图像路径 */
+    char mm_note[256];                  /* 上下文卡备注 */
+    char mm_card[NP_MM_CARD_CAP];       /* 上下文卡文本（4KB） */
+    np_mm_list_t mm;                    /* 8 附件清单 */
     float c1_ratio;                     /* 文档智能面板 workspace 份额 */
     int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
     np_c1_outline_t c1_outline;         /* MD 大纲 */
@@ -1207,6 +1215,7 @@ static void np_t8_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_capture(notepad *a, np_doc *d, const char *source,
                           const char *action);
 static void np_c1_scan_ui(notepad *a, np_doc *d);
@@ -9213,6 +9222,10 @@ static void np_config_load(notepad *a) {
             /* D3: 协作评审；坏行 fail-closed：保留内存现状，不中断加载 */
             (void)np_collab_load(&a->cl, val);
         }
+        else if (!strcmp(key, "d1mm")) {
+            /* D1: 多模态附件清单；坏行 fail-closed：保留内存现状 */
+            (void)np_mm_load(&a->mm, val);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -9354,6 +9367,12 @@ static void np_config_save(notepad *a) {
         static char clbuf[NP_COLLAB_SAVE_CAP];
         if (np_collab_save(&a->cl, clbuf, sizeof clbuf) && clbuf[0])
             fprintf(f, "d3rv=%s\n", clbuf);
+    }
+    /* D1: 多模态附件清单（单行；6KB 缓冲 static 避栈） */
+    {
+        static char mmbuf[NP_MM_SAVE_CAP];
+        if (np_mm_save(&a->mm, mmbuf, sizeof mmbuf) && mmbuf[0])
+            fprintf(f, "d1mm=%s\n", mmbuf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -14193,6 +14212,108 @@ static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
     }
 }
 
+/* ============================== D1: 多模态上下文基础 ====================== */
+static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
+    char line[320];
+    (void)d;
+    if (!a) return;
+    cui_scroll(ui, "np-mm-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_mm = false;
+            return;
+        }
+        cui_text(ui, "多模态上下文（D1 · 探索池 · 图像元数据与来源打包）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "先搭数据层：只读图像头部识别格式与宽高，并列记录"
+                     "来源路径、字节数与 SHA-256 指纹，生成候选上下文卡。"
+                     "图像语义理解/OCR 未实现，需支持视觉的后端在转正后消费。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+
+        /* 路径输入 + 文件对话框（单文件，多文件可用拖放逐个加入） */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_input(ui, "mm-path", a->mm_path, sizeof a->mm_path,
+                      .label = "图像路径", .width = CUI_FILL);
+            if (cui_button(ui, "选择文件…", .size = CUI_SIZE_SM)) {
+                char p[NP_PATH_CAP];
+                if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                        .kind = CUI_FILE_OPEN, .title = "选择图像",
+                        .filter_name = "图像文件",
+                        .filter = "*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*" },
+                        p, sizeof p))
+                    snprintf(a->mm_path, sizeof a->mm_path, "%s", p);
+            }
+        }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "加入附件", .variant = CUI_BUTTON_PRIMARY,
+                           .size = CUI_SIZE_SM)) {
+                bool ok = np_mm_add_file(&a->mm, a->mm_path);
+                np_toast(a, ok ? "附件已加入" : "加入失败",
+                         ok ? "候选·待确认：格式/宽高/指纹已校验"
+                            : "文件缺失、格式不支持、超过 12MB、重复或已满",
+                         ok ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+                if (ok) a->mm_path[0] = '\0';
+            }
+            if (cui_button(ui, "移除选中", .size = CUI_SIZE_SM)) {
+                if (a->mm_sel >= 0 && a->mm_sel < a->mm.n) {
+                    np_mm_remove(&a->mm, a->mm_sel);
+                    a->mm_sel = -1;
+                    a->mm_card[0] = '\0';
+                }
+            }
+        }
+        cui_input(ui, "mm-note", a->mm_note, sizeof a->mm_note,
+                  .label = "上下文卡备注", .width = CUI_FILL);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "生成上下文卡", .size = CUI_SIZE_SM)) {
+                bool ok = np_mm_render_card(&a->mm, a->mm_note,
+                                            a->mm_card, sizeof a->mm_card);
+                np_toast(a, ok ? "上下文卡已生成" : "生成失败",
+                         ok ? "候选文本，可复制给支持视觉的后端"
+                            : "文本缓冲不足（4KB 上限）",
+                         ok ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+            }
+            if (a->mm_card[0] && a->ui &&
+                cui_button(ui, "复制上下文卡", .size = CUI_SIZE_SM))
+                cui_set_clipboard_text(a->ui, a->mm_card);
+        }
+        if (a->mm_card[0])
+            cui_textarea(ui, "mm-card", a->mm_card, sizeof a->mm_card,
+                         .label = "上下文卡（候选文本）", .height = 130);
+
+        cui_separator(ui);
+        snprintf(line, sizeof line, "图像附件（%d/%d）", a->mm.n, NP_MM_MAX);
+        cui_text(ui, line, .size = 11, .font = CUI_FONT_MEDIUM);
+        if (a->mm.n == 0) {
+            cui_text(ui, "暂无附件。选择图像或拖放文件后输入路径加入。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        } else {
+            if (a->mm_sel >= a->mm.n) a->mm_sel = -1;
+            for (int i = 0; i < a->mm.n; i++) {
+                const np_mm_item_t *it = &a->mm.it[i];
+                snprintf(line, sizeof line, "%d) %s [%s] %ldx%ld · %ldB",
+                         i + 1, it->name, np_mm_format_name(it->fmt),
+                         it->w, it->h, it->len);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, line, .size = CUI_SIZE_SM,
+                                   .selected = a->mm_sel == i))
+                        a->mm_sel = (a->mm_sel == i) ? -1 : i;
+                }
+                if (a->mm_sel == i) {
+                    snprintf(line, sizeof line, "来源：%s", it->path);
+                    cui_text(ui, line, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    snprintf(line, sizeof line, "SHA-256：%s…", it->hash16);
+                    cui_text(ui, line, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                }
+            }
+        }
+        cui_text(ui, "边界：只读解析头部，不解码像素；清单单行持久化在 "
+                     "config.ini d1mm 键，重启后仍可查看来源与指纹。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+    }
+}
+
 /* ============================== C1: 文档专属智能 =========================== */
 /* 按当前文档类型确定面板模式（打开时调用一次）。 */
 static void np_c1_scan_ui(notepad *a, np_doc *d)
@@ -16399,6 +16520,9 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "协作评审（D3）", .icon = CUI_ICON_USERS,
                                   .checked = a->show_collab))
                     a->show_collab = !a->show_collab;
+                if (cui_menu_item(ui, "多模态上下文（D1）", .icon = CUI_ICON_IMAGE,
+                                  .checked = a->show_mm))
+                    a->show_mm = !a->show_mm;
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -16960,6 +17084,20 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_collab_panel_dock(ui, a, d);
             }
+        } else if (a->show_mm) {
+            cui_split(ui, "np_mm_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_mm_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -17249,6 +17387,13 @@ int main(int argc, char **argv) {
     g.cl_body[0] = '\0';
     g.cl_query[0] = '\0';
     np_collab_init(&g.cl);
+    /* D1: 多模态附件默认不显示；图像清单为空 */
+    g.show_mm = false;
+    g.mm_sel = -1;
+    g.mm_path[0] = '\0';
+    g.mm_note[0] = '\0';
+    g.mm_card[0] = '\0';
+    np_mm_init(&g.mm);
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;

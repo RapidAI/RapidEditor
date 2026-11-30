@@ -86,6 +86,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_rag.c
                # D3 协作评审（评审线程锚定 revision+指纹+行/字节双引用，可共享评审包）
                src/np_collab.c
+               # D1 多模态上下文基础（图像头部元数据和来源打包，UI-free 纯 C99）
+               src/np_multimodal.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
