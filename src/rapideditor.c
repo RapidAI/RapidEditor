@@ -79,6 +79,7 @@
 #include "np_t9gate.h"         /* T9: 更新切换前黄金样本门禁 + 更新审计日志 */
 #include "np_c4timeline.h"     /* C4: 持久化 AI 时间线（revision+快照并列，可搜索可回滚） */
 #include "np_rag.h"           /* D2: 项目级 RAG 探索（本地内容索引+行级/偏移级双引用） */
+#include "np_collab.h"         /* D3: 协作评审（评审线程锚定 revision+指纹，可共享评审包） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -754,6 +755,13 @@ typedef struct notepad {
     np_rag_index_t rag;                 /* ~3.5MB：notepad 全局避栈 */
     np_rag_hit_t rag_hits[NP_RAG_MAX_RESULTS];
     int  rag_nhits;
+    /* D3: 协作评审（S3 探索池，评审线程锚定 revision+指纹+行/字节双引用） */
+    bool show_collab;
+    int  cl_sel;                        /* 列表选中（-1 = 无） */
+    char cl_author[NP_COLLAB_AUTHOR_CAP];
+    char cl_body[NP_COLLAB_BODY_CAP];
+    char cl_query[64];                  /* 搜索框 */
+    np_collab_list_t cl;                /* ~17KB：评审线程列表（newest-first） */
     float c1_ratio;                     /* 文档智能面板 workspace 份额 */
     int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
     np_c1_outline_t c1_outline;         /* MD 大纲 */
@@ -1198,6 +1206,7 @@ static void np_t8_load_ui(notepad *a);
 static void np_t8_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_capture(notepad *a, np_doc *d, const char *source,
                           const char *action);
 static void np_c1_scan_ui(notepad *a, np_doc *d);
@@ -9200,6 +9209,10 @@ static void np_config_load(notepad *a) {
             /* C4: 时间线元数据；坏行 fail-closed：保留内存现状 */
             (void)np_c4_load(&a->c4_tl, val);
         }
+        else if (!strcmp(key, "d3rv")) {
+            /* D3: 协作评审；坏行 fail-closed：保留内存现状，不中断加载 */
+            (void)np_collab_load(&a->cl, val);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -9335,6 +9348,12 @@ static void np_config_save(notepad *a) {
         char c4buf[NP_C4_MAX * 128 + 8];
         if (np_c4_save(&a->c4_tl, c4buf, sizeof c4buf))
             fprintf(f, "c4tl=%s\n", c4buf);
+    }
+    /* D3: 协作评审（单行评审包；32KB 缓冲 static 避栈，坏数据不落盘） */
+    {
+        static char clbuf[NP_COLLAB_SAVE_CAP];
+        if (np_collab_save(&a->cl, clbuf, sizeof clbuf) && clbuf[0])
+            fprintf(f, "d3rv=%s\n", clbuf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -14021,6 +14040,159 @@ static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
     }
 }
 
+/* ============================== D3: 协作评审 ============================== */
+/* 行号换算：1-based，offset 所在行 = 之前 '\n' 数 + 1。 */
+static long np_collab_line_at(const char *text, size_t len, long off)
+{
+    long line = 1;
+    for (long i = 0; i < off && (size_t)i < len; i++)
+        if (text[i] == '\n') line++;
+    return line;
+}
+
+static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
+    char line[320];
+    if (!a) return;
+    cui_scroll(ui, "np-cl-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_collab = false;
+            return;
+        }
+        cui_text(ui, "协作评审（D3 · 探索池 · 评审线程锚定 revision+指纹）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "为选区建评审：锚定当前 revision 与内容 SHA-256 指纹，"
+                     "并列行区间与字节偏移；文档改动后诚实降级为"
+                     "「摘录仍可定位/已失效」。评审包可经剪贴板共享。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+
+        /* 新增评审：作者 + 正文 + 当前选区 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_input(ui, "cl-author", a->cl_author, sizeof a->cl_author,
+                      .label = "评审人");
+            if (cui_button(ui, "为选区添加评审", .variant = CUI_BUTTON_PRIMARY)) {
+                if (!d || d->is_hex || d->len <= 0) {
+                    np_toast(a, "无法添加", "评审需要当前文本文档", CUI_TONE_WARNING);
+                } else if (!a->cl_author[0] || !a->cl_body[0]) {
+                    np_toast(a, "无法添加", "评审人与正文不能为空", CUI_TONE_WARNING);
+                } else {
+                    long lo = NP_MIN(d->caret, d->anchor);
+                    long hi = NP_MAX(d->caret, d->anchor);
+                    if (lo < 0) lo = 0;
+                    if (hi > d->len) hi = d->len;
+                    /* caret/anchor 是字符间偏移，选中区间即 [lo,hi) */
+                    long ls = np_collab_line_at(d->text, (size_t)d->len, lo);
+                    long le = np_collab_line_at(d->text, (size_t)d->len,
+                                                hi > lo ? hi - 1 : lo);
+                    long nid = -1;
+                    bool ok = np_collab_add(&a->cl, a->cl_author,
+                                            d->path[0] ? np_base(d->path)
+                                                       : "未命名",
+                                            d->uid, (long)d->content_rev,
+                                            d->text, (size_t)d->len,
+                                            ls, le, lo, hi, a->cl_body,
+                                            (long)time(NULL), &nid);
+                    np_toast(a, ok ? "评审已添加" : "添加失败",
+                             ok ? "候选·待确认；锚定当前 revision+指纹"
+                                : "区间非法或列表已满（32 条上限）",
+                             ok ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
+                    if (ok) a->cl_body[0] = '\0';
+                }
+            }
+        }
+        cui_input(ui, "cl-body", a->cl_body, sizeof a->cl_body,
+                  .label = "评审正文", .width = CUI_FILL);
+        cui_separator(ui);
+
+        /* 评审包导出/导入（剪贴板为桥，单行格式与 d3rv 键一致） */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "导出评审包", .size = CUI_SIZE_SM)) {
+                static char pkg[NP_COLLAB_SAVE_CAP];     /* 32KB 避栈 */
+                if (np_collab_save(&a->cl, pkg, sizeof pkg) && a->ui)
+                    cui_set_clipboard_text(a->ui, pkg);
+                else
+                    np_toast(a, "导出失败", "评审包序列化超限", CUI_TONE_WARNING);
+            }
+            if (cui_button(ui, "导入评审包", .size = CUI_SIZE_SM)) {
+                const char *pkg = a->ui ? cui_get_clipboard_text(a->ui) : NULL;
+                if (pkg && np_collab_load(&a->cl, pkg)) {
+                    a->cl_sel = -1;
+                    np_toast(a, "评审包已导入", "fail-closed 校验通过，"
+                             "候选·待确认", CUI_TONE_SUCCESS);
+                } else {
+                    np_toast(a, "导入失败", "剪贴板不是合法评审包（整体拒绝）",
+                             CUI_TONE_WARNING);
+                }
+            }
+        }
+        cui_input(ui, "搜索（评审人/正文/文档）", a->cl_query,
+                  sizeof a->cl_query, .width = CUI_FILL);
+        cui_separator(ui);
+
+        int hits[NP_COLLAB_MAX];
+        int nh = np_collab_search(&a->cl, a->cl_query, hits, NP_COLLAB_MAX);
+        if (nh == 0) {
+            cui_text(ui, a->cl.n == 0 ? "暂无评审线程。为选区添加第一条评审。"
+                                      : "无匹配条目。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        } else {
+            if (a->cl_sel >= a->cl.n) a->cl_sel = -1;
+            for (int k = 0; k < nh; k++) {
+                int i = hits[k];
+                const np_collab_t *t = &a->cl.t[i];
+                snprintf(line, sizeof line, "%s#%ld %s · %s · L%ld-%ld",
+                         t->status == NP_COLLAB_RESOLVED ? "✓" : "○",
+                         t->id, t->author, t->doc_name, t->line_start,
+                         t->line_end);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, line, .size = CUI_SIZE_SM,
+                                   .selected = a->cl_sel == i)) {
+                        a->cl_sel = (a->cl_sel == i) ? -1 : i;
+                    }
+                }
+                if (a->cl_sel == i) {
+                    cui_text(ui, t->body, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+                    int verdict = d && !d->is_hex && d->len > 0
+                                  ? np_collab_anchor_check(
+                                        t, d->text, (size_t)d->len)
+                                  : NP_COLLAB_STALE;
+                    snprintf(line, sizeof line,
+                             "rev=%ld · 长度 %ld · 指纹 %s · %s",
+                             t->rev, t->len,
+                             t->hash16[0] ? t->hash16 : "无",
+                             np_collab_verdict_name(verdict));
+                    cui_text(ui, line, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    if (t->quoted[0]) {
+                        snprintf(line, sizeof line, "摘录：「%s」", t->quoted);
+                        cui_text(ui, line, .size = 10,
+                                 .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+                    }
+                    cui_row(ui, .gap = 6) {
+                        if (t->status == NP_COLLAB_OPEN) {
+                            if (cui_button(ui, "解决", .size = CUI_SIZE_SM))
+                                np_collab_resolve(&a->cl, t->id,
+                                                  (long)time(NULL));
+                        } else if (cui_button(ui, "重开", .size = CUI_SIZE_SM)) {
+                            np_collab_reopen(&a->cl, t->id);
+                        }
+                        if (cui_button(ui, "删除", .size = CUI_SIZE_SM)) {
+                            np_collab_delete(&a->cl, t->id);
+                            a->cl_sel = -1;
+                        }
+                    }
+                }
+            }
+            int on = 0, rs = 0;
+            np_collab_counts(&a->cl, &on, &rs);
+            snprintf(line, sizeof line,
+                     "共 %d 条 · 显示 %d 条（待处理 %d · 已解决 %d · ✓=已解决）",
+                     a->cl.n, nh, on, rs);
+            cui_text(ui, line, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+        }
+    }
+}
+
 /* ============================== C1: 文档专属智能 =========================== */
 /* 按当前文档类型确定面板模式（打开时调用一次）。 */
 static void np_c1_scan_ui(notepad *a, np_doc *d)
@@ -16224,6 +16396,9 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "项目检索（D2 · RAG）", .icon = CUI_ICON_SEARCH,
                                   .checked = a->show_rag))
                     a->show_rag = !a->show_rag;
+                if (cui_menu_item(ui, "协作评审（D3）", .icon = CUI_ICON_USERS,
+                                  .checked = a->show_collab))
+                    a->show_collab = !a->show_collab;
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -16771,6 +16946,20 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_rag_panel_dock(ui, a, d);
             }
+        } else if (a->show_collab) {
+            cui_split(ui, "np_cl_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_collab_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -17053,6 +17242,13 @@ int main(int argc, char **argv) {
     snprintf(g.rag_query, sizeof g.rag_query, "");
     snprintf(g.rag_root, sizeof g.rag_root, ".");
     np_rag_init(&g.rag, ".");
+    /* D3: 协作评审默认不显示；评审列表为空，时钟由 UI 注入。 */
+    g.show_collab = false;
+    g.cl_sel = -1;
+    g.cl_author[0] = '\0';
+    g.cl_body[0] = '\0';
+    g.cl_query[0] = '\0';
+    np_collab_init(&g.cl);
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;
