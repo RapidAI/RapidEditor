@@ -348,6 +348,58 @@ static void cui__ed_ghost_clear(cui__ed_state *st) {
     st->ghost_len = 0;          /* the buffer stays allocated for reuse */
 }
 
+/* B6 (chained ghost accept): parse the first segment of a multi-line
+ * suggestion — up to '\n' — stripping tabstops along the way:
+ *   ${1:default} -> default (caret lands inside on first occurrence)
+ *   ${2}         -> ""     (bare stop; caret lands at its position)
+ * Bare $n is NOT a stop (a literal "$5" in text must survive).
+ * Writes the insertable text into ins (cap bytes, NUL-terminated) and
+ * returns its length. *tab_off is the caret offset within the inserted
+ * text, or -1 when the segment has no tabstop (caret falls to segment
+ * end). *rest points just past the segment's newline, or NULL when the
+ * whole suggestion is consumed by this segment. Pure function, no state. */
+static int cui__ed_ghost_seg(const char *ghost, char *ins, int cap,
+                             int *tab_off, const char **rest) {
+    int j = 0, i = 0;
+    *tab_off = -1;
+    *rest = NULL;
+    while (ghost[i] && ghost[i] != '\n') {
+        if (ghost[i] == '$') {
+            const char *body = NULL, *bend = NULL, *next = NULL;
+            if (ghost[i + 1] == '{') {
+                int k = i + 2;
+                while (ghost[k] >= '0' && ghost[k] <= '9') k++;
+                if (ghost[k] == ':') {
+                    int e = k;
+                    while (ghost[e] && ghost[e] != '}') e++;
+                    if (ghost[e] == '}') {
+                        body = ghost + k + 1; bend = ghost + e; next = ghost + e + 1;
+                    }
+                } else if (ghost[k] == '}') {
+                    body = bend = ghost + k; next = ghost + k + 1;   /* ${n} */
+                }
+            }
+            if (next) {
+                if (body == bend && *tab_off < 0) *tab_off = j;   /* ${n}: bare stop */
+                while (body < bend && j < cap - 1) {
+                    if (*tab_off < 0) *tab_off = j;
+                    ins[j++] = *body++;
+                }
+                i = (int)(next - ghost);
+                continue;
+            }
+        }
+        if (j < cap - 1) ins[j++] = ghost[i];
+        i++;
+    }
+    ins[j] = 0;
+    if (ghost[i] == '\n') {
+        *rest = ghost[i + 1] ? ghost + i + 1 : NULL;
+        /* a trailing '\r' before the '\n' was kept out of the text */
+    }
+    return j;
+}
+
 static bool cui__ed_replace(cui__ed *E, int a, int b, const char *t, int n, int kind) {
     if (E->ro) return false;
     int m = 0;
@@ -931,8 +983,8 @@ static void cui__paint_editor(cui_ctx *ui, cui_node *n, void *data) {
         float cx = x0 + p->caret_px;
         cui_draw_rect(ui, (cui_rect){ roundf(cx * ui->scale) / ui->scale - 0.75f, y + ty, 1.5f, fh }, CUI_CORNERS(0.75f), cui_alpha(p->caret, a));
         /* inline suggestion (ghost text) right after the caret: the first
-         * line of the suggestion, plus an extra-lines marker when the
-         * suggestion spans more than one line (Tab accepts it all) */
+         * line of the suggestion, plus an extra-lines marker. Tab accepts
+         * segment by segment (B6 chained accept), Shift+Tab accepts all. */
         if (p->ghost && p->ghost_len > 0) {
             int fl = p->ghost_len;
             for (int i = 0; i < p->ghost_len; i++)
@@ -1043,8 +1095,9 @@ void cui_code_editor_ghost(cui_ctx *ui, const char *id, const char *text) {
     }
     int n = 0;
     while (text[n] && n < cap) n++;
-    /* Multi-line suggestions are kept whole: Tab accepts everything and
-     * the renderer shows the first line plus an extra-lines marker. */
+    /* Multi-line suggestions are kept whole: Tab accepts them segment by
+     * segment (chained, B6), Shift+Tab accepts everything; the renderer
+     * shows the first line plus an extra-lines marker. */
     memcpy(s->ghost, text, (size_t)n);
     s->ghost[n] = 0;
     s->ghost_len = n;
@@ -1426,8 +1479,32 @@ static void cui__edf_edit_keys(cui__edf *f) {
     if (cui_key_pressed(ui, CUI_KEY_TAB) && !(f->mods & CUI_MOD_CTRL)) {
         s0 = CUI_MIN(e->cursor, e->anchor); s1 = CUI_MAX(e->cursor, e->anchor);
         if (st->ghost_len > 0 && s1 == s0) {
-            /* accept the inline suggestion as one undoable edit */
-            cui__ed_replace(E, s0, s0, st->ghost, st->ghost_len, 1);
+            if (shift) {
+                /* Shift+Tab: accept the whole suggestion as one undoable edit */
+                cui__ed_replace(E, s0, s0, st->ghost, st->ghost_len, 1);
+            } else {
+                /* B6 chained accept: take the first segment (line, with
+                 * tabstops stripped); the remainder stays as the ghost so
+                 * further Tabs keep accepting segment by segment. */
+                char ins[2048];
+                int tab_off = -1;
+                const char *rest = NULL;
+                int n = cui__ed_ghost_seg(st->ghost, ins, (int)sizeof ins,
+                                          &tab_off, &rest);
+                if (n > 0 && cui__ed_replace(E, s0, s0, ins, n, 1)) {
+                    if (rest) {
+                        int rn = 0;
+                        while (rest[rn] && rn < 2048) rn++;
+                        memcpy(st->ghost, rest, (size_t)rn);
+                        st->ghost[rn] = 0;
+                        st->ghost_len = rn;
+                        st->ghost_cursor = (tab_off >= 0) ? s0 + tab_off : e->cursor;
+                        if (tab_off >= 0)
+                            e->cursor = e->anchor = e->last_cursor = st->ghost_cursor;
+                    }
+                    /* rest == NULL: fully consumed, ghost stays cleared */
+                }
+            }
         } else if (shift || s1 > s0) cui__ed_indent(E, shift);
         else {
             int col = cui__ed_caret_col(E, s0), n = E->use_tabs ? 1 : E->tab - col % E->tab;
