@@ -66,6 +66,18 @@
 #include "np_dc4.h"            /* DC4: 控制流高级结构还原（CFG 模式识别，回跳锚点） */
 #include "np_dc5.h"            /* DC5: V0–V3 分级等价验证门面（候选·未验证，fail-closed） */
 #include "np_dc8.h"            /* DC8: 候选源码审查与生命周期（只读，写回必须 Patch Job） */
+#include "np_dc6.h"            /* DC6: 模块级重构与依赖图（L3 假设，候选·只读） */
+#include "np_dc7.h"            /* DC7: 符号与调试信息融合（强证据优先·候选·只读） */
+#include "np_r7ext.h"          /* R7: 深度分析器扩展（DC1 扩展项·后端/导入/能力协商） */
+#include "np_aitool.h"         /* T6: AI 工具选择与计划卡（决策层·候选·只读） */
+#include "np_b4diag.h"         /* B4: 诊断→修复闭环（多来源聚合·候选·只读） */
+#include "np_agent.h"          /* C2: 本地 Agent 会话化（多轮 + 写门禁 + 变更回读） */
+#include "np_t8audit.h"        /* T8: 审计、许可与回滚（版本链 + 许可分级 + 候选·只读） */
+#include "np_b6.h"             /* B6: 补全升级（多行 + tabstop + 链式接受 + 来源指示） */
+#include "np_c1doc.h"          /* C1: 文档专属智能（MD 大纲 · Mermaid 校验 · HTML 定位 · LaTeX 日志） */
+#include "np_c3act.h"          /* C3: 智能动作包（JSON 规则包导入/导出 + 适用性元数据） */
+#include "np_t9gate.h"         /* T9: 更新切换前黄金样本门禁 + 更新审计日志 */
+#include "np_c4timeline.h"     /* C4: 持久化 AI 时间线（revision+快照并列，可搜索可回滚） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -100,6 +112,8 @@
 
 #ifdef __ANDROID__
 #include <SDL.h> /* SDL_OpenURL: ACTION_VIEW intent for files and links */
+#include <SDL_atomic.h>
+#include <jni.h>
 #endif
 
 #define NP_TEXT_INIT  ((size_t)64 * 1024)              /* initial buffer per tab */
@@ -359,11 +373,19 @@ typedef struct np_ai_history {
     int  target_s, target_e;
 } np_ai_history;
 
-/* A user-saved AI instruction. Tasks >= 7 index into this array. */
+/* A user-saved AI instruction. Tasks >= 7 index into this array.
+ * C3: 除 name/inst 外携带规则包元数据（track/适用文件类型/魔数/上下文/输出），
+ * 经 config.ini aiact<N>_meta 单行键持久化；零值即默认（both/selection/answer）。 */
 #define NP_AI_ACTION_MAX 8
 typedef struct np_ai_action {
     char name[48];
     char inst[512];
+    /* C3 元数据（np_c3_action_t 子集；语义见 np_c3act.h） */
+    int  c3_track;
+    char c3_filetypes[96];              /* "*.md,*.tex"；空 = 不限 */
+    char c3_magic[48];                  /* hex 字节前缀；空 = 不限 */
+    int  c3_ctx;
+    int  c3_out;
 } np_ai_action;
 
 /* Unsaved document snapshot written on exit / periodic autosave. */
@@ -508,6 +530,7 @@ typedef struct notepad {
     cui_font font_active;               /* the cui_font currently set on the mono role */
     bool welcome_dismissed;             /* hide the start screen on an empty session */
     int  pending_action, pending_doc;
+    bool quit_for_update;               /* desktop: launch installer, then quit */
 
     /* dialogs */
     bool dlg_confirm, dlg_replace, dlg_goto, dlg_help, dlg_about, dlg_lang;
@@ -545,6 +568,13 @@ typedef struct notepad {
     bool dlg_update;                    /* Online update: check GitHub Releases */
     char update_buf[512];               /* scratch lines for the update dialog */
     int  upd_last_check, upd_last_dl;   /* poll caches: request redraw on flip */
+    /* T9: 更新切换前黄金样本门禁 + 审计日志（门禁只在本桌面构建跑） */
+    np_t9_gate_t    t9_gate;
+    np_t9_journal_t t9_journal;
+    bool t9_strict;                     /* 门禁未过禁止安装（默认 true） */
+    bool t9_override;                   /* 本次下载人工放行（记入 journal） */
+    bool t9_ran;                        /* 本次下载后是否已跑过门禁 */
+    bool t9_see_journal;                /* 展开审计日志区 */
     char find_query[256];
     char replace_with[256];
     char goto_buf[32];
@@ -646,6 +676,86 @@ typedef struct notepad {
     int  dc8_sel;                       /* 当前选中的候选函数下标 */
     bool dc8_opened;                    /* 是否已打开生成文档 */
     bool dc8_show_guidance;             /* 是否显示写回拦截引导 */
+    /* DC6: 模块级重构与依赖图（L3 假设，候选·只读） ---------------------- */
+    np_dc6_result_t dc6_result;         /* 全局实例，避免栈溢出 */
+    char dc6_md[NP_DC6_MAX_RENDER];     /* 模块级报告 Markdown */
+    char dc6_ctx[NP_DC6_MAX_CTX];       /* AI 上下文包 */
+    int  dc6_sel;                       /* 当前选中的模块下标 */
+    bool dc6_done;                      /* 是否已做过模块级分析 */
+    /* DC7: 符号与调试信息融合（强证据优先，候选·只读） -------------------- */
+    np_dc7_result_t dc7_result;         /* 全局实例，避免栈溢出 */
+    char dc7_md[NP_DC7_MAX_RENDER];     /* 融合报告 Markdown */
+    char dc7_ctx[NP_DC7_MAX_CTX];       /* AI 上下文包 */
+    char dc7_debug_text[2048];          /* 导入的调试名文本（剪贴板粘贴） */
+    int  dc7_sel;                       /* 当前选中的融合条目下标 */
+    bool dc7_done;                      /* 是否已做过融合分析 */
+    /* R7: 深度分析器扩展（DC1 扩展项；结果大，放全局避免栈溢出） -------- */
+    np_r7_registry_t r7_reg;            /* 后端扩展注册表 */
+    np_r7_negotiation_t r7_neg;         /* 能力协商结果 */
+    np_r7_result_t r7_result;           /* 导入的函数候选 */
+    bool r7_neg_done;                   /* 是否已做过能力协商 */
+    bool r7_import_done;                /* 是否已解析导入文本 */
+    char r7_import_text[NP_R7_MAX_CTX]; /* 外部分析器输出文本（粘贴） */
+    char r7_md[NP_R7_MAX_RENDER];       /* 报告 */
+    int  r7_sel;                        /* 当前函数 tab */
+    /* T6: AI 工具选择与计划卡（决策层，候选·只读） ---------------------- */
+    np_aitool_plan_t t6_plan;           /* 决策/计划结果（全局避免栈溢出） */
+    bool t6_total_granted;              /* 首次总授权标志（会话内） */
+    bool t6_plan_done;                  /* 是否已做过决策 */
+    char t6_ai_text[512];               /* AI 回填决策文本（剪贴板） */
+    char t6_md[NP_AT_MAX_RENDER];       /* 报告 */
+    /* B4: 诊断→修复闭环（多来源聚合 + 修复候选，候选·只读） ------------- */
+    bool show_b4;                       /* 诊断面板（与 AI/审查等 dock 互斥） */
+    float b4_ratio;                     /* 诊断面板 workspace 份额 */
+    np_b4_result_t b4_result;           /* 聚合诊断（全局实例，避免栈溢出） */
+    np_b4_fixset_t b4_fixes;            /* 修复候选（全局实例） */
+    char b4_input[NP_B4_MAX_CTX];       /* 导入的诊断日志文本（剪贴板粘贴） */
+    char b4_ai_text[NP_B4_MAX_CTX];     /* AI 回填的修复建议文本（剪贴板） */
+    char b4_ctx[NP_B4_MAX_CTX];         /* 供 AI 的修复上下文 */
+    char b4_md[NP_B4_MAX_RENDER];       /* 报告 Markdown */
+    int  b4_sel;                        /* 选中的诊断下标 */
+    bool b4_done;                       /* 是否已聚合诊断 */
+    /* C2: 本地 Agent 会话化（多轮消息 + 写门禁 + 变更回读，候选·只读） -- */
+    bool show_agent;                    /* 会话面板 dock */
+    float agent_ratio;                  /* 会话面板 workspace 份额 */
+    np_ag_session_t agent_sess;         /* 会话（全局实例，>1MB 避免栈溢出） */
+    char agent_id[NP_AG_MAX_ID];        /* 会话 ID（可输入） */
+    char agent_allow[NP_AG_MAX_LIST_CAP]; /* 写白名单输入 */
+    char agent_input[NP_AG_MAX_TEXT];   /* 本轮用户输入 */
+    char agent_md[NP_AG_MAX_RENDER];    /* 会话报告 Markdown */
+    bool agent_done;                    /* 是否已创建会话 */
+    /* T8: 审计、许可与回滚（版本链 + 许可分级 + 停用/回滚候选，候选·只读） -- */
+    bool show_t8;                       /* 审计面板 dock */
+    float t8_ratio;                     /* 审计面板 workspace 份额 */
+    np_t8_ledger_t t8_ledger;           /* 账本（全局实例，约 1.5MB 避免栈溢出） */
+    np_t8_rollback_t t8_plan;           /* 回滚候选计划 */
+    char t8_tool[NP_T8_MAX_ID];         /* 工具 ID 输入 */
+    char t8_ver[NP_T8_MAX_VER];         /* 版本输入 */
+    char t8_license[NP_T8_MAX_TEXT];    /* 许可证输入 */
+    char t8_source[NP_T8_MAX_REF];      /* 来源输入 */
+    char t8_cmd[NP_T8_MAX_CMD];         /* 安装命令输入 */
+    char t8_sha[65];                    /* SHA-256 输入 */
+    char t8_md[NP_T8_MAX_RENDER];       /* 审计报告 */
+    bool t8_applied;                    /* 最近一次注入回调是否外部生效 */
+    /* C1: 文档专属智能（大纲/Mermaid/HTML/LaTeX 串接，候选·只读） ---------- */
+    bool show_c1;                       /* 文档智能面板（与 AI/审查等 dock 互斥） */
+    /* C4: 持久化 AI 时间线（与 AI 面板/B3 审查等 AI 写回通道联动） */
+    bool show_c4;
+    np_c4_timeline_t c4_tl;
+    int  c4_sel;                        /* 列表选中索引（-1 = 无） */
+    char c4_query[64];                  /* 搜索框 */
+    float c1_ratio;                     /* 文档智能面板 workspace 份额 */
+    int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
+    np_c1_outline_t c1_outline;         /* MD 大纲 */
+    np_c1_mmlist_t  c1_mm;              /* Mermaid 块 */
+    np_c1_elements_t c1_el;             /* HTML 元素 */
+    np_c1_diaglist_t c1_dl;             /* 诊断（Mermaid 校验 / LaTeX 日志） */
+    np_c1_rwset_t   c1_rw;              /* 大纲改写候选 */
+    char c1_md[NP_C1_MAX_RENDER];       /* 报告渲染 */
+    char c1_ctx[8192];                  /* AI 上下文（对齐 ai_extra 容量） */
+    char c1_ai_in[NP_C1_MAX_RENDER];    /* AI 建议回填输入 */
+    int  c1_sel;                        /* 当前选中条目 */
+    bool c1_done;                       /* 是否已扫描 */
     /* R6: 补丁影响分析报告（当前字节 vs 对照版本） ---------------------- */
     bool dlg_pi;
     char pi_report[NP_PI_MAX_SUMMARY];
@@ -738,6 +848,11 @@ typedef struct notepad {
     bool dlg_ai_actions;
     int  ai_action_edit;                /* -1 = new, >=0 = index being edited */
     char ai_act_name[48], ai_act_inst[512];
+    /* C3: 规则包共享（导入/导出）对话框状态 */
+    char c3_pkg_text[NP_C3_MAX_EXPORT]; /* 规则包 JSON（输入/导出结果） */
+    char c3_log[NP_C3_MAX_RENDER];      /* 解析/合并结果报告 */
+    bool c3_done;                       /* 是否已解析/合并过 */
+    np_c3_package_t c3_pkg;             /* 已解析包（~25KB，放全局避栈溢出） */
 
     /* Smart paste: clipboard is detected before insertion, never silently
      * rewritten. The user chooses converted or raw at confirm time. */
@@ -1032,6 +1147,53 @@ static void np_texthex_run_ui(notepad *a);
 static void np_texthex_copy_ctx_ui(notepad *a);
 static void np_texthex_ai_ui(notepad *a);
 static void np_texthex_goto_ui(notepad *a, int idx);
+/* DC6 模块级重构（定义于 np_cfg_panel 之后） */
+static void np_dc6_analyze_ui(notepad *a);
+static void np_dc6_copy_ctx_ui(notepad *a);
+static void np_dc6_ai_ui(notepad *a);
+static void np_dc6_goto_ui(notepad *a, int module_index, int member_index);
+/* DC7 符号调试融合（定义于 np_cfg_panel 之后） */
+static void np_dc7_fuse_ui(notepad *a);
+static void np_dc7_import_ui(notepad *a);
+static void np_dc7_goto_ui(notepad *a, int entry_index);
+/* R7 深度分析器扩展（定义于 np_cfg_panel 之后） */
+static void np_r7_init_ui(notepad *a);
+static void np_r7_paste_ui(notepad *a);
+static void np_r7_negotiate_ui(notepad *a);
+static void np_r7_import_ui(notepad *a);
+static void np_r7_goto_ui(notepad *a, int func_index, int line_index);
+/* B4 诊断→修复闭环（定义于 np_goto_tex_source 之后） */
+static void np_b4_aggregate_ui(notepad *a);
+static void np_b4_copy_ctx_ui(notepad *a);
+static void np_b4_ai_ui(notepad *a);
+static void np_b4_goto_ui(notepad *a, int diag_index);
+static void np_b4_copy_report_ui(notepad *a);
+static void np_b4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+/* C2 本地 Agent 会话化（定义于 np_b4_panel_dock 之后） */
+static void np_agent_new_ui(notepad *a);
+static void np_agent_send_ui(notepad *a);
+static void np_agent_step_ui(notepad *a);
+static void np_agent_write_ui(notepad *a);
+static void np_agent_save_ui(notepad *a);
+static void np_agent_load_ui(notepad *a);
+static void np_agent_cancel_ui(notepad *a);
+static void np_agent_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+/* T8 审计许可回滚（定义于 np_agent_panel_dock 之后） */
+static void np_t8_record_ui(notepad *a);
+static void np_t8_disable_ui(notepad *a);
+static void np_t8_plan_ui(notepad *a);
+static void np_t8_apply_ui(notepad *a);
+static void np_t8_save_ui(notepad *a);
+static void np_t8_load_ui(notepad *a);
+static void np_t8_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_c4_capture(notepad *a, np_doc *d, const char *source,
+                          const char *action);
+static void np_c1_scan_ui(notepad *a, np_doc *d);
+static void np_c1_copy_ctx_ui(notepad *a);
+static void np_c1_apply_rw_ui(notepad *a, np_doc *d, int idx);
+static void np_c1_send_diff_ui(notepad *a, const char *inst);
+static void np_c1_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 /* AI assistant helpers (defined with the background workers, used by dialogs). */
 static void np_ai_start(notepad *a);
 static void np_maclaw_login_start(notepad *a);
@@ -2054,8 +2216,67 @@ static void np_request_quit(notepad *a) {
             np_try_autosave_close(a, a->docs[i]);
     }
     int idx = np_first_dirty(a);
-    if (idx >= 0) np_confirm(a, ACT_QUIT, idx);   /* one document at a time */
-    else cui_app_quit(NULL);
+    if (idx >= 0) {
+        np_confirm(a, ACT_QUIT, idx);   /* one document at a time */
+        return;
+    }
+    /* An update installs only after the editor is ready to exit: launching
+     * the installer first would leave this process holding the old .exe and
+     * the user would see both windows.  A failed launch keeps us alive so the
+     * error stays visible in the update dialog. */
+    if (a->quit_for_update) {
+        a->quit_for_update = false;
+        if (!np_updater_install()) return;
+    }
+    cui_app_quit(NULL);
+}
+
+#ifdef __ANDROID__
+/* Gesture-nav back is delivered to Activity.onBackPressed / OnBackInvokedCallback
+ * on Android's UI thread, not as an SDL event.  The JNI entry point only sets a
+ * flag; the SDL thread consumes it from the frame loop below. */
+static SDL_atomic_t g_android_back;
+JNIEXPORT void JNICALL
+Java_com_rapidaire_rapideditor_MainActivity_requestBackFromAndroid(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    SDL_AtomicSet(&g_android_back, 1);
+}
+#endif
+
+/* Android back gesture / tablet left-edge swipe.  CUI_KEY_BACK is only
+ * produced by the SDL backend (system back key or edge swipe), so desktop
+ * builds keep their existing Esc / Ctrl+Q behaviour.  Back first dismisses
+ * the modal layer, then leaves immersive mode, and only then asks to save. */
+static void np_back_pressed(notepad *a) {
+    bool any_dialog = np_any_dialog(a) || a->dlg_settings || a->dlg_texthex || a->dlg_ti;
+    if (any_dialog) {
+        a->dlg_confirm = a->dlg_replace = a->dlg_goto = a->dlg_help = a->dlg_about = a->dlg_lang = false;
+        a->dlg_settings = a->dlg_latex_tpl = a->dlg_reload = a->dlg_tpl_online = a->dlg_tinytex = false;
+        a->dlg_update = a->dlg_hexgoto = a->dlg_hexfind = a->dlg_pi = a->dlg_binsum = false;
+        a->dlg_bt = a->dlg_btgen = a->dlg_texthex = a->dlg_latex_table = a->dlg_latex_tidy = false;
+        a->dlg_latex_fonts = a->dlg_math_preview = a->dlg_ai_actions = a->dlg_smart_paste = false;
+        a->dlg_maclaw = a->dlg_llm_prov = a->dlg_searchprof = a->dlg_mcp = a->dlg_kb = false;
+        a->dlg_featcard = a->dlg_sqlquery = a->dlg_ti = a->dlg_find_files = false;
+        np_tree_op_open = false;
+        np_tree_op = NP_TREE_OP_NONE;
+        a->pending_action = ACT_NONE;
+        a->pending_doc = -1;
+        return;
+    }
+    if (a->zen) { np_zen_set(a, false); return; }
+    np_request_quit(a);
+}
+
+/* One back action per short window even if the touch swipe and the system
+ * back callback both report the same physical gesture. */
+static void np_back_action(notepad *a) {
+#ifdef __ANDROID__
+    static Uint32 last_ms;
+    Uint32 now = SDL_GetTicks();
+    if (last_ms && now - last_ms < 400) return;
+    last_ms = now;
+#endif
+    np_back_pressed(a);
 }
 
 static void np_open_lang_dialog(notepad *a) {
@@ -3301,6 +3522,152 @@ static void np_install_close_hook(void) {
 
 /* User-saved AI instructions. They are persisted immediately so a saved
  * action survives even if the app is closed without a clean exit. */
+/* ---- C3: 智能动作包（导入/导出） helpers（候选·只读，写回内存动作表需用户点击） ---- */
+
+/* np_ai_action → np_c3_action_t（字段一一对应，零默认语义一致）。 */
+static void np_c3_from_ai_action(const np_ai_action *src, np_c3_action_t *dst)
+{
+    memset(dst, 0, sizeof *dst);
+    if (!src || !dst) return;
+    snprintf(dst->name, sizeof dst->name, "%s", src->name);
+    snprintf(dst->inst, sizeof dst->inst, "%s", src->inst);
+    dst->track = src->c3_track;
+    dst->ctx = src->c3_ctx;
+    dst->out = src->c3_out;
+    snprintf(dst->filetypes, sizeof dst->filetypes, "%s", src->c3_filetypes);
+    snprintf(dst->magic, sizeof dst->magic, "%s", src->c3_magic);
+}
+
+/* np_c3_action_t → np_ai_action（合并导入回写用）。 */
+static void np_c3_to_ai_action(const np_c3_action_t *src, np_ai_action *dst)
+{
+    dst->c3_track = src->track;
+    dst->c3_ctx = src->ctx;
+    dst->c3_out = src->out;
+    snprintf(dst->name, sizeof dst->name, "%s", src->name);
+    snprintf(dst->inst, sizeof dst->inst, "%s", src->inst);
+    snprintf(dst->c3_filetypes, sizeof dst->c3_filetypes, "%s", src->filetypes);
+    snprintf(dst->c3_magic, sizeof dst->c3_magic, "%s", src->magic);
+}
+
+/* 把当前动作表导出为 JSON 规则包文本（放入输入框 + 剪贴板）。 */
+static void np_c3_export_ui(notepad *a)
+{
+    np_c3_action_t acts[NP_AI_ACTION_MAX];
+    int i;
+    for (i = 0; i < a->ai_action_count && i < NP_AI_ACTION_MAX; ++i)
+        np_c3_from_ai_action(&a->ai_actions[i], &acts[i]);
+    {
+        np_c3_status_t st = np_c3_export(acts, i, "我的动作包", "1.0", "",
+                                         a->c3_pkg_text, sizeof a->c3_pkg_text);
+        if (st == NP_C3_OK) {
+            a->c3_done = false;
+            a->c3_log[0] = '\0';
+            snprintf(a->c3_log, sizeof a->c3_log,
+                     "已导出 %d 条动作 → JSON 规则包（已复制到剪贴板）。\n"
+                     "把文本发给同事，对方在「解析预览 → 合并导入」即可加入。",
+                     i);
+            a->c3_done = true;
+            if (a->ui) cui_set_clipboard_text(a->ui, a->c3_pkg_text);
+            np_toast(a, "已导出", "规则包 JSON 已复制到剪贴板", CUI_TONE_SUCCESS);
+        } else {
+            snprintf(a->c3_log, sizeof a->c3_log,
+                     "导出失败（err=%d）：动作数或容量超限。", (int)st);
+            a->c3_done = true;
+            np_toast(a, "导出失败", "请减少动作数量后重试", CUI_TONE_WARNING);
+        }
+    }
+}
+
+/* 解析输入框中的规则包 JSON → 校验 → 报告（不写回动作表）。 */
+static void np_c3_preview_ui(notepad *a)
+{
+    int line = 0;
+    np_c3_status_t st = np_c3_parse(a->c3_pkg_text, &g.c3_pkg, &line);
+    a->c3_done = true;
+    if (st != NP_C3_OK) {
+        const char *why = st == NP_C3_ERR_PARSE ? "JSON 语法/结构错误"
+                        : st == NP_C3_ERR_BAD   ? "字段非法（未知枚举/必填缺失/超长）"
+                        : st == NP_C3_ERR_FULL  ? "动作数超上限"
+                                                : "参数错误";
+        snprintf(a->c3_log, sizeof a->c3_log,
+                 "解析失败：%s（行 %d）。fail-closed：未导入任何内容。\n"
+                 "格式：{\"package\":\"包名\",\"actions\":[{\"name\":…,"
+                 "\"instruction\":…,\"track\":…,\"filetypes\":[…],"
+                 "\"magic\":…,\"context\":…,\"output\":…}]}",
+                 why, line);
+        np_toast(a, "解析失败", "规则包 JSON 非法，未导入", CUI_TONE_WARNING);
+        return;
+    }
+    {
+        np_c3_status_t vst = np_c3_validate(&g.c3_pkg, a->c3_log,
+                                            (size_t)NP_C3_MAX_RENDER);
+        if (vst != NP_C3_OK) {
+            np_toast(a, "校验失败", "规则包不变量被破坏", CUI_TONE_WARNING);
+            return;
+        }
+        {
+            size_t pos = strlen(a->c3_log);
+            int i;
+            snprintf(a->c3_log + pos, sizeof a->c3_log - pos,
+                     "解析成功：%s（%d 条动作）。\n", g.c3_pkg.pkg_name,
+                     g.c3_pkg.n);
+            pos = strlen(a->c3_log);
+            for (i = 0; i < g.c3_pkg.n && i < NP_C3_MAX_ACTIONS; ++i) {
+                const np_c3_action_t *act = &g.c3_pkg.actions[i];
+                char row[256];
+                snprintf(row, sizeof row, "%d. %s · 轨道:%s · 上下文:%s · 输出:%s%s%s\n",
+                         i + 1, act->name, np_c3_track_name(act->track),
+                         np_c3_ctx_name(act->ctx), np_c3_out_name(act->out),
+                         act->filetypes[0] ? " · 类型:" : "",
+                         act->filetypes[0] ? act->filetypes : "");
+                snprintf(a->c3_log + pos, sizeof a->c3_log - pos, "%s", row);
+                pos = strlen(a->c3_log);
+                if (pos >= sizeof a->c3_log - 300) {
+                    snprintf(a->c3_log + pos, sizeof a->c3_log - pos, "…（截断）\n");
+                    break;
+                }
+            }
+            snprintf(a->c3_log + pos, sizeof a->c3_log - pos,
+                     "\n确认无误后点「合并导入」（同名替换、新名追加；"
+                     "上限 %d 条，超量整体拒绝）。\n所有内容均为候选·待确认。",
+                     NP_AI_ACTION_MAX);
+        }
+    }
+}
+
+/* 合并导入：把已解析的包按名合并进动作表并持久化。 */
+static void np_c3_import_ui(notepad *a)
+{
+    np_c3_status_t st;
+    if (!a->c3_done || g.c3_pkg.n <= 0) {
+        np_toast(a, "请先解析", "点「解析预览」后再导入", CUI_TONE_INFO);
+        return;
+    }
+    {
+        int i;
+        np_c3_action_t acts[NP_AI_ACTION_MAX];
+        int count = a->ai_action_count;
+        for (i = 0; i < count && i < NP_AI_ACTION_MAX; ++i)
+            np_c3_from_ai_action(&a->ai_actions[i], &acts[i]);
+        st = np_c3_merge(&g.c3_pkg, acts, &count, NP_AI_ACTION_MAX,
+                         a->c3_log, sizeof a->c3_log);
+        if (st != NP_C3_OK) {
+            np_toast(a, st == NP_C3_ERR_FULL ? "容量不足" : "导入失败",
+                     st == NP_C3_ERR_FULL ? "动作数超上限，未做任何修改"
+                                          : "规则包非法，未做任何修改",
+                     CUI_TONE_WARNING);
+            return;
+        }
+        for (i = 0; i < count; ++i)
+            np_c3_to_ai_action(&acts[i], &a->ai_actions[i]);
+        a->ai_action_count = count;
+        if (a->ai_task >= 7 + a->ai_action_count) a->ai_task = 6;
+        np_config_save(a);
+        np_toast(a, "已导入", "动作表已更新并保存", CUI_TONE_SUCCESS);
+    }
+}
+
 static void np_ai_actions_dialog(cui_ctx *ui, notepad *a) {
     cui_dialog(ui, "自定义 AI 动作", &a->dlg_ai_actions,
                .description = "保存常用指令，之后在 AI 面板的「任务」中一键调用",
@@ -3313,8 +3680,13 @@ static void np_ai_actions_dialog(cui_ctx *ui, notepad *a) {
                                 .description = "填好下面的名称与指令，点「新建」即可保存第一个动作。");
             for (int i = 0; i < a->ai_action_count; i++) {
                 char line[192];
-                snprintf(line, sizeof line, "%d. %s — %.60s", i + 1,
-                         a->ai_actions[i].name, a->ai_actions[i].inst);
+                const np_ai_action *ai = &a->ai_actions[i];
+                if (ai->c3_filetypes[0])
+                    snprintf(line, sizeof line, "%d. %s — %.44s [适用: %s]",
+                             i + 1, ai->name, ai->inst, ai->c3_filetypes);
+                else
+                    snprintf(line, sizeof line, "%d. %s — %.60s", i + 1,
+                             ai->name, ai->inst);
                 cui_row(ui, .width = CUI_FILL, .gap = 6, .align = CUI_ALIGN_CENTER) {
                     cui_text(ui, line, .size = 11, .nowrap = false);
                     if (cui_button(ui, "编辑", .size = CUI_SIZE_SM,
@@ -3346,6 +3718,35 @@ static void np_ai_actions_dialog(cui_ctx *ui, notepad *a) {
                          .label = "指令（当前选区或全文会附在指令之后）", .height = 90);
             cui_text(ui, "动作只回答不改正文；结果可在 AI 面板插入光标处或复制。",
                      .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            /* ---- C3: 规则包共享（导入/导出，候选·待确认） ---- */
+            cui_separator(ui);
+            cui_text(ui, "规则包共享（C3 · 导入/导出，候选·待确认）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_text(ui, "把动作导出为 JSON 规则包分享；导入按名合并"
+                         "（同名替换、新名追加），fail-closed：非法包整体拒绝。"
+                         "带文件类型/魔数约束的动作只会在匹配文档上自动填指令。",
+                     .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            cui_textarea(ui, "c3-pkg", a->c3_pkg_text, sizeof a->c3_pkg_text,
+                         .label = "规则包 JSON（粘贴导入 / 导出结果）", .height = 130);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "导出当前动作", .size = CUI_SIZE_SM))
+                    np_c3_export_ui(a);
+                if (cui_button(ui, "粘贴", .size = CUI_SIZE_SM)) {
+                    const char *clip = cui_get_clipboard_text(ui);
+                    if (clip && clip[0]) {
+                        snprintf(a->c3_pkg_text, sizeof a->c3_pkg_text, "%s", clip);
+                        np_toast(a, "已粘贴", "点「解析预览」校验", CUI_TONE_INFO);
+                    } else np_toast(a, "粘贴失败", "剪贴板为空", CUI_TONE_WARNING);
+                }
+                if (cui_button(ui, "解析预览", .size = CUI_SIZE_SM))
+                    np_c3_preview_ui(a);
+                if (cui_button(ui, "合并导入", .size = CUI_SIZE_SM,
+                               .variant = CUI_BUTTON_PRIMARY))
+                    np_c3_import_ui(a);
+            }
+            if (a->c3_done && a->c3_log[0])
+                cui_text(ui, a->c3_log, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
         }
         cui_dialog_footer(ui) {
             if (cui_button(ui, "新建", .variant = CUI_BUTTON_GHOST)) {
@@ -3408,6 +3809,9 @@ static void np_searchprof_dialog(notepad *a, cui_ctx *ui); /* X9: 定义在 np_c
 static void np_mcp_dialog(notepad *a, cui_ctx *ui);        /* X6: 定义在 np_config_path 之后 */
 static void np_kb_dialog(notepad *a, cui_ctx *ui);         /* X10: 定义在 np_mcp_dialog 之后 */
 static void np_ti_dialog(notepad *a, cui_ctx *ui);         /* T3/T4: 定义在 np_kb_dialog 之后 */
+static void np_t6_decide_ui(notepad *a, const char *purpose); /* T6: 定义在 np_ti_dialog 之后 */
+static void np_t6_copy_ctx_ui(notepad *a);
+static void np_t6_apply_ui(notepad *a);
 static void np_featcard_dialog(notepad *a, cui_ctx *ui);   /* F4: 定义在 np_ti_dialog 之后 */
 static void np_sqlquery_dialog(notepad *a, cui_ctx *ui);   /* F6: 定义在 np_featcard_dialog 之后 */
 static void np_pi_dialog(notepad *a, cui_ctx *ui);         /* R6: 定义在 np_hex_diff_dialog 之后 */
@@ -3455,6 +3859,7 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
                 a->dlg_confirm = false;
                 a->pending_action = ACT_NONE;
                 a->pending_doc = -1;
+                a->quit_for_update = false;   /* cancelled: no installer, no exit */
             }
             if (cui_button(ui, "不保存", .variant = CUI_BUTTON_GHOST)) {
                 int act = a->pending_action, idx = a->pending_doc;
@@ -4460,6 +4865,7 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
             "Ctrl 1 .. 9     跳到第 N 个标签",
             "Ctrl S          保存     / Ctrl Shift S 另存为…",
             "Ctrl Q          退出",
+            "平板左滑 / 系统返回  关闭对话框、退出沉浸模式，再按退出（未保存时先询问）",
             "Ctrl F          查找（编辑器内置查找栏）",
             "Ctrl H          查找和替换",
             "Ctrl Shift F    在文件中查找（目录搜索）",
@@ -4576,7 +4982,89 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
                         snprintf(a->update_buf, sizeof a->update_buf,
                                  "下载完成：%s", np_updater_dest_path());
                         cui_text(ui, a->update_buf, .size = 12);
-                        cui_text(ui, "点击「安装」运行安装包；也可打开所在文件夹。", .size = 12);
+
+                        /* ---- T9 黄金样本门禁（切换前跑，通过才允许安装） ----
+                         * 进程内复跑 R8/F9/DC9 黄金样例核心契约，不联网不 spawn。
+                         * 样例目录缺失 → BLOCKED（fail-closed），可人工放行。 */
+                        if (!a->t9_ran) {
+                            np_t9_gate_run(&a->t9_gate, "tests/golden");
+                            a->t9_ran = true;
+                        }
+                        {
+                            const np_t9_gate_t *gt = &a->t9_gate;
+                            snprintf(a->update_buf, sizeof a->update_buf,
+                                     "黄金样本门禁（T9）：%s",
+                                     gt->state == NP_T9_PASSED ? "全部通过" :
+                                     gt->state == NP_T9_FAILED ? "未通过" :
+                                     gt->state == NP_T9_BLOCKED ? "样例不可用" :
+                                     "未运行");
+                            cui_text(ui, a->update_buf, .size = 13, .font = CUI_FONT_MEDIUM);
+                            if (gt->state == NP_T9_BLOCKED)
+                                cui_text(ui, gt->error, .size = 11,
+                                         .color = CUI_COLOR_TEXT_MUTED);
+                            if (a->t9_see_journal || gt->state != NP_T9_PASSED) {
+                                char row[160];
+                                for (int i = 0; i < gt->nchecks; i++) {
+                                    const np_t9_check_t *c = &gt->checks[i];
+                                    if (gt->state == NP_T9_PASSED && !a->t9_see_journal)
+                                        continue;
+                                    snprintf(row, sizeof row, "%s %s · %s%s%s",
+                                             c->ok ? "✓" : "✗", c->name,
+                                             c->ok ? "" : " — ", c->detail,
+                                             c->ok ? "" : "");
+                                    cui_text(ui, row, .size = 11,
+                                             .color = c->ok ? CUI_COLOR_TEXT_MUTED
+                                                            : CUI_COLOR_DANGER);
+                                }
+                            }
+                            if (gt->state != NP_T9_PASSED) {
+                                cui_text(ui, "蓝图 T9：通过才切换。门禁未过时默认禁止安装。",
+                                         .size = 11, .color = CUI_COLOR_DANGER);
+                                if (cui_button(ui, "人工放行本次更新（记入审计日志）")) {
+                                    a->t9_override = true;
+                                    np_t9_journal_record(&a->t9_journal,
+                                        np_updater_latest_tag(),
+                                        gt->state, (long)time(NULL));
+                                    np_t9_journal_mark_installed(&a->t9_journal,
+                                        np_updater_latest_tag());
+                                    np_toast(a, "T9 人工放行", "已放行并记入审计日志",
+                                             CUI_TONE_WARNING);
+                                }
+                            }
+                            if (cui_button(ui, a->t9_see_journal ? "收起门禁明细"
+                                                                 : "展开门禁明细"))
+                                a->t9_see_journal = !a->t9_see_journal;
+                            if (a->t9_see_journal) {
+                                char alert[256];
+                                char row2[160];
+                                if (np_t9_alert_text(&a->t9_journal, alert,
+                                                     sizeof alert))
+                                    cui_text(ui, alert, .size = 11,
+                                             .color = CUI_COLOR_DANGER);
+                                for (int i = 0; i < a->t9_journal.n; i++) {
+                                    const np_t9_journal_entry_t *e =
+                                        &a->t9_journal.e[i];
+                                    snprintf(row2, sizeof row2,
+                                             "%s · %s%s%s", e->version,
+                                             e->installed ? "已安装" : "未安装",
+                                             e->rolled_back ? "· 已回滚" : "",
+                                             e->overridden ? "· 人工放行" : "");
+                                    cui_text(ui, row2, .size = 11,
+                                             .color = CUI_COLOR_TEXT_MUTED);
+                                }
+                                if (a->t9_journal.n > 0 &&
+                                    a->t9_journal.e[0].installed &&
+                                    !a->t9_journal.e[0].rolled_back &&
+                                    cui_button(ui, "标记最近一次更新为已回滚")) {
+                                    np_t9_journal_rollback(&a->t9_journal,
+                                        a->t9_journal.e[0].version);
+                                    np_toast(a, "T9 回滚", "已标记回滚",
+                                             CUI_TONE_INFO);
+                                }
+                            }
+                        }
+                        cui_text(ui, "点击「安装」运行安装包并退出编辑器；也可打开所在文件夹。",
+                                 .size = 12);
 #endif
                     } else if (ds == NP_UPD_DL_FAILED) {
                         cui_text(ui, "下载失败", .size = 14, .font = CUI_FONT_MEDIUM);
@@ -4602,11 +5090,40 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
                 && (ds2 == NP_UPD_DL_IDLE || ds2 == NP_UPD_DL_FAILED)
                 && cui_button(ui, "下载安装包", .variant = CUI_BUTTON_PRIMARY)) {
                 np_updater_start_download();
+                a->t9_ran = false;          /* T9: 新包新门禁 */
+                a->t9_override = false;
+                a->t9_see_journal = false;
             }
             if (cs2 == NP_UPD_OK && np_update_tag_is_newer(np_updater_latest_tag())
-                && np_updater_asset_url()[0] && ds2 == NP_UPD_DL_DONE
-                && cui_button(ui, "安装", .variant = CUI_BUTTON_PRIMARY)) {
-                np_updater_install();
+                && np_updater_asset_url()[0] && ds2 == NP_UPD_DL_DONE) {
+#ifndef __ANDROID__
+                /* T9: 严格模式下门禁未过（且未人工放行）→ 不出现安装按钮。 */
+                bool t9_ok = a->t9_override || !a->t9_strict
+                             || a->t9_gate.state == NP_T9_PASSED;
+                if (t9_ok) {
+                    if (cui_button(ui, "安装", .variant = CUI_BUTTON_PRIMARY)) {
+                        if (!a->t9_override) {
+                            /* T9: 切换前记审计（放行路径已在放行时记录）。 */
+                            np_t9_journal_record(&a->t9_journal,
+                                np_updater_latest_tag(), a->t9_gate.state,
+                                (long)time(NULL));
+                            np_t9_journal_mark_installed(&a->t9_journal,
+                                np_updater_latest_tag());
+                        }
+                        /* Save/close guard first, then np_request_quit()
+                         * launches the installer and exits once it is safe
+                         * to replace the .exe. */
+                        a->quit_for_update = true;
+                        np_request_quit(a);
+                    }
+                } else {
+                    cui_text(ui, "黄金样本门禁未过，安装已禁止（可人工放行）。",
+                             .size = 11, .color = CUI_COLOR_DANGER);
+                }
+#else
+                if (cui_button(ui, "安装", .variant = CUI_BUTTON_PRIMARY))
+                    np_updater_install();   /* the system installer runs alongside the app */
+#endif
             }
             if (cui_button(ui, "关闭")) a->dlg_update = false;
         }
@@ -5694,6 +6211,8 @@ static bool np_ai_apply(notepad *a) {
     }
     int s0 = NP_MAX(0, NP_MIN(a->ai_target_s, d->len));
     int s1 = NP_MAX(s0, NP_MIN(a->ai_target_e, d->len));
+    /* C4: 写回前记录检查点（revision+快照并列） */
+    np_c4_capture(a, d, "AI", "AI 面板写回（检查点）");
     const char *src = np_ai_is_rewrite(a->ai_task) ? a->ai_staged : a->ai_result;
     if (!src[0]) src = a->ai_result;
     size_t rl = strlen(src);
@@ -8163,11 +8682,151 @@ static void np_ti_dialog(notepad *a, cui_ctx *ui) {
         cui_text(ui, "T7 降级链（当前本机选择）", .size = 13, .font = CUI_FONT_MEDIUM);
         cui_text(ui, a->ti_pick_show, .size = 12, .color = CUI_COLOR_TEXT_MUTED);
 
+        cui_separator(ui);
+        cui_text(ui, "T6 · AI 工具选择与计划卡", .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "AI 依任务与架构从 T2 白名单候选里选工具，生成「将自动安装 X 并调用 Y」计划；首次总授权后后台执行、不再逐步询问。本面板只生成计划，不执行安装。",
+                 .size = 11, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_checkbox(ui, "已获首次总授权（允许自动准备分析工具）", &a->t6_total_granted);
+            if (cui_button(ui, "AI 选择工具", .size = CUI_SIZE_SM))
+                np_t6_decide_ui(a, "decompile");
+            if (cui_button(ui, "复制计划上下文", .size = CUI_SIZE_SM))
+                np_t6_copy_ctx_ui(a);
+        }
+        cui_input(ui, "t6-ai", a->t6_ai_text, sizeof a->t6_ai_text,
+                  .label = "AI 回填决策（tool_id | 理由 | 置信度）", .width = CUI_FILL);
+        if (cui_button(ui, "应用 AI 决策", .size = CUI_SIZE_SM))
+            np_t6_apply_ui(a);
+        if (a->t6_plan_done) {
+            char line[600];
+            snprintf(line, sizeof line, "选中：%s · 来源=%s · 置信度=%d/100 · %s%s",
+                     a->t6_plan.chosen_tool[0] ? a->t6_plan.chosen_tool : "(无)",
+                     np_aitool_source_name(a->t6_plan.source_kind),
+                     a->t6_plan.conf,
+                     a->t6_plan.needs_grant ? "需首次总授权" : "已授权",
+                     np_aitool_executable(&a->t6_plan) ? " · 可执行" : " · 不可执行");
+            cui_text(ui, line, .size = 12, .nowrap = false);
+            if (a->t6_plan.reason[0]) {
+                snprintf(line, sizeof line, "理由：%s", a->t6_plan.reason);
+                cui_text(ui, line, .size = 11, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            }
+            {
+                int si;
+                for (si = 0; si < a->t6_plan.nsteps && si < NP_AT_MAX_STEPS; si++) {
+                    const np_aitool_step_t *s = &a->t6_plan.steps[si];
+                    snprintf(line, sizeof line, "%d. %s — %s", si + 1, s->title, s->detail);
+                    cui_text(ui, line, .size = 11, .nowrap = false,
+                             .color = s->status == NP_AT_PLAN_FAILED ? CUI_COLOR_WARNING :
+                                      CUI_COLOR_TEXT_MUTED);
+                }
+            }
+            if (cui_button(ui, "复制计划报告", .size = CUI_SIZE_SM)) {
+                if (a->ui) cui_set_clipboard_text(a->ui, a->t6_md);
+                np_toast(a, "已复制 T6 计划报告", "候选·待确认", CUI_TONE_INFO);
+            }
+        }
+
         cui_dialog_footer(ui) {
             if (cui_button(ui, "关闭", .variant = CUI_BUTTON_PRIMARY))
                 a->dlg_ti = false;
         }
     }
+}
+
+/* ---- T6 AI 工具选择 helpers（决策层，候选·只读，不执行安装） ---- */
+/* 从 T2 白名单构造候选（tool_id 必属白名单；arch_ok 由 np_tool_supports 判定） */
+static void np_t6_build_candidates(notepad *a, np_aitool_candidates_t *c)
+{
+    size_t i, n;
+    np_aitool_candidates_init(c);
+    if (!a->ti_wl) return;
+    n = np_whitelist_count(a->ti_wl);
+    for (i = 0; i < n && i < NP_AT_MAX_CANDIDATES; i++) {
+        const np_tool_entry_t *e = np_whitelist_at(a->ti_wl, i);
+        bool arch_ok, installed, need_install;
+        np_ti_tier_t tier;
+        char detail[160];
+        if (!e) continue;
+        arch_ok = np_tool_supports(e, a->ti_plat.arch, a->ti_plat.os);
+        installed = (strcmp(e->id, "ghidra") == 0 && a->ti_plat.has_ghidra) ||
+                    (strcmp(e->id, "jdk") == 0 && a->ti_plat.has_jdk);
+        need_install = !installed;
+        tier = installed ? NP_TI_TIER_INSTALLED : NP_TI_TIER_SYSTEM;
+        snprintf(detail, sizeof detail, "v%s · %s · %s", e->version, e->purpose,
+                 e->license[0] ? e->license : "license?");
+        (void)np_aitool_candidates_add(c, e->id, tier, need_install, arch_ok, detail);
+    }
+}
+
+static void np_t6_decide_ui(notepad *a, const char *purpose)
+{
+    np_aitool_candidates_t cands;
+    np_ti_pick_t rule;
+    np_aitool_status_t st;
+    memset(&rule, 0, sizeof rule);
+    np_t6_build_candidates(a, &cands);
+    if (cands.n <= 0) {
+        np_toast(a, "决策失败", "T2 白名单为空，请先加载白名单", CUI_TONE_WARNING);
+        return;
+    }
+    /* 复用 T7 的规则挑选作为基线（bundled 可用；系统工具 objdump） */
+    (void)np_ti_pick(&a->ti_plat, purpose, a->ti_plat.arch, true, "objdump", &rule);
+    st = np_aitool_decide(&a->ti_plat, purpose, a->ti_plat.arch, &cands, &rule,
+                          a->t6_total_granted, NULL, NULL, "ti-whitelist", &a->t6_plan);
+    a->t6_plan_done = true;
+    a->t6_md[0] = '\0';
+    if (np_aitool_render(&a->t6_plan, a->t6_md, sizeof a->t6_md) < 0)
+        a->t6_md[0] = '\0';
+    if (st == NP_AT_ERR_NOGRANT) {
+        np_toast(a, "需首次总授权", "计划已生成，勾选总授权后可执行；未授权不安装/不调用",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    if (st != NP_AT_OK) {
+        np_toast(a, "决策失败", np_aitool_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    np_toast(a, "已生成工具选择计划", "候选·待确认；本面板不执行安装", CUI_TONE_INFO);
+}
+
+static void np_t6_copy_ctx_ui(notepad *a)
+{
+    np_aitool_candidates_t cands;
+    np_ti_pick_t rule;
+    char ctx[NP_AT_MAX_CTX];
+    memset(&rule, 0, sizeof rule);
+    if (!a->ui) return;
+    np_t6_build_candidates(a, &cands);
+    (void)np_ti_pick(&a->ti_plat, "decompile", a->ti_plat.arch, true, "objdump", &rule);
+    if (np_aitool_build_context(&a->ti_plat, "decompile", a->ti_plat.arch,
+                                &cands, &rule, ctx, sizeof ctx) < 0) {
+        np_toast(a, "复制失败", "上下文构造失败", CUI_TONE_WARNING);
+        return;
+    }
+    cui_set_clipboard_text(a->ui, ctx);
+    np_toast(a, "已复制决策上下文", "无二进制字节；粘贴给本地/外部 AI 后回填", CUI_TONE_INFO);
+}
+
+static void np_t6_apply_ui(notepad *a)
+{
+    np_aitool_candidates_t cands;
+    if (!a->t6_plan_done) {
+        np_toast(a, "回填失败", "请先生成工具选择计划", CUI_TONE_WARNING);
+        return;
+    }
+    if (!a->t6_ai_text[0]) {
+        np_toast(a, "回填失败", "决策文本为空", CUI_TONE_WARNING);
+        return;
+    }
+    np_t6_build_candidates(a, &cands);
+    if (!np_aitool_apply_ai(&a->t6_plan, &cands, a->t6_ai_text)) {
+        np_toast(a, "回填被拒", "格式非法或工具不在白名单，已保持规则选择（fail-closed）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    if (np_aitool_render(&a->t6_plan, a->t6_md, sizeof a->t6_md) < 0)
+        a->t6_md[0] = '\0';
+    np_toast(a, "已采纳 AI 决策", "候选·未确认；本面板不执行安装", CUI_TONE_INFO);
 }
 
 /* Snapshot files live next to config.ini. Keeping them as plain UTF-8 makes
@@ -8477,6 +9136,21 @@ static void np_config_load(notepad *a) {
                     snprintf(a->ai_actions[idx].name, sizeof a->ai_actions[idx].name, "%s", val);
                 else if (!strcmp(field, "inst"))
                     snprintf(a->ai_actions[idx].inst, sizeof a->ai_actions[idx].inst, "%s", val);
+                /* C3: 规则包元数据（track|filetypes|magic|ctx|out 单行） */
+                else if (!strcmp(field, "meta")) {
+                    np_c3_action_t m;
+                    if (np_c3_meta_unpack(val, &m) == NP_C3_OK) {
+                        a->ai_actions[idx].c3_track = m.track;
+                        a->ai_actions[idx].c3_ctx = m.ctx;
+                        a->ai_actions[idx].c3_out = m.out;
+                        snprintf(a->ai_actions[idx].c3_filetypes,
+                                 sizeof a->ai_actions[idx].c3_filetypes,
+                                 "%s", m.filetypes);
+                        snprintf(a->ai_actions[idx].c3_magic,
+                                 sizeof a->ai_actions[idx].c3_magic,
+                                 "%s", m.magic);
+                    } /* 坏 meta 行 fail-closed：保留零默认，不中断加载 */
+                }
                 if (a->ai_actions[idx].name[0] && idx + 1 > a->ai_action_count)
                     a->ai_action_count = idx + 1;
             }
@@ -8506,6 +9180,15 @@ static void np_config_load(notepad *a) {
             }
         }
         else if (!strcmp(key, "maclaw_hub")) snprintf(a->maclaw_hub, sizeof a->maclaw_hub, "%s", val);
+        else if (!strcmp(key, "t9_strict")) a->t9_strict = atoi(val) != 0;
+        else if (!strcmp(key, "t9_journal")) {
+            /* T9: 审计日志；坏行 fail-closed：保留内存现状，不中断加载 */
+            (void)np_t9_journal_load(&a->t9_journal, val);
+        }
+        else if (!strcmp(key, "c4tl")) {
+            /* C4: 时间线元数据；坏行 fail-closed：保留内存现状 */
+            (void)np_c4_load(&a->c4_tl, val);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -8613,9 +9296,34 @@ static void np_config_save(notepad *a) {
             a->ai_inline ? 1 : 0, a->inline_delay);
     for (int i = 0; i < a->ai_action_count && i < NP_AI_ACTION_MAX; i++) {
         const np_ai_action *act = &a->ai_actions[i];
+        char c3meta[NP_C3_FILETYPES_CAP + NP_C3_MAGIC_CAP + NP_C3_NAME_CAP];
+        np_c3_action_t m;
         fprintf(f, "aiact%d_name=%s\naiact%d_inst=%s\n", i,
                 np_cfg_one_line(act->name, cfgline1, sizeof cfgline1), i,
                 np_cfg_one_line(act->inst, cfgline2, sizeof cfgline2));
+        /* C3: 元数据单行键；打包失败（'|' 等）跳过该行，不阻塞其余保存 */
+        snprintf(m.name, sizeof m.name, "%s", act->name);
+        snprintf(m.inst, sizeof m.inst, "%s", act->inst);
+        m.track = act->c3_track; m.ctx = act->c3_ctx; m.out = act->c3_out;
+        snprintf(m.filetypes, sizeof m.filetypes, "%s", act->c3_filetypes);
+        snprintf(m.magic, sizeof m.magic, "%s", act->c3_magic);
+        if (np_c3_meta_pack(&m, c3meta, sizeof c3meta) == NP_C3_OK)
+            fprintf(f, "aiact%d_meta=%s\n", i, c3meta);
+    }
+    /* T9: 更新审计日志（单行）与严格模式开关 */
+    {
+        char jbuf[NP_T9_JOURNAL_MAX * 64];
+        if (np_t9_journal_save(&a->t9_journal, jbuf, sizeof jbuf))
+            fprintf(f, "t9_journal=%s\nt9_strict=%d\n", jbuf,
+                    a->t9_strict ? 1 : 0);
+        else
+            fprintf(f, "t9_strict=%d\n", a->t9_strict ? 1 : 0);
+    }
+    /* C4: AI 时间线元数据（单行；快照在磁盘独立文件，重启后仍可回滚） */
+    {
+        char c4buf[NP_C4_MAX * 128 + 8];
+        if (np_c4_save(&a->c4_tl, c4buf, sizeof c4buf))
+            fprintf(f, "c4tl=%s\n", c4buf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -9488,6 +10196,7 @@ static void np_inline_start(notepad *a, np_doc *d) {
              "2. 最多四行、不超过 300 字符，宁短勿长；需要多行时直接用换行。\n"
              "3. 不要重复 <CURSOR> 之后已有的内容。\n"
              "4. 没有合理续写时只输出一个空行。\n"
+             "5. 需要用户后续填写的位置可用光标占位 ${1:占位文字}，接受后光标会落在占位处。\n"
              "---<CURSOR> 之前---\n%s\n---<CURSOR>---\n%s\n---结束---",
              NP_LANGS[d->lang].label, head, tail);
     snprintf(a->inline_url, sizeof a->inline_url, "%s", p->url);
@@ -9546,8 +10255,38 @@ static void np_editor_pane(cui_ctx *ui, notepad *a, np_doc *d) {
                 }
                 cui_spacer(ui);
                 if (cui_code_editor_ghost_active(a->ui, d->editor_id)) {
-                    cui_text(ui, "Tab 接受补全 · Esc 忽略", .size = 11,
-                             .color = CUI_COLOR_TEXT_MUTED);
+                    /* B6: 多行补全提示链式接受；同时展示来源（AI 生成 · 候选） */
+                    const char *gt = cui_code_editor_ghost_text(a->ui, d->editor_id);
+                    int segs = np_b6_segment_count(gt);
+                    if (segs > 1) {
+                        char hint[128], prev[NP_B6_MAX_PREVIEW];
+                        snprintf(hint, sizeof hint,
+                                 "Tab 接受下一段（余 %d 段）· Shift+Tab 全部 · Esc 忽略",
+                                 np_b6_remaining(gt));
+                        cui_text(ui, hint, .size = 11,
+                                 .color = CUI_COLOR_TEXT_MUTED);
+                        if (np_b6_next_preview(gt, prev, sizeof prev) > 0) {
+                            char pv[NP_B6_MAX_PREVIEW + 32];
+                            snprintf(pv, sizeof pv, "下一段：%s", prev);
+                            cui_text(ui, pv, .size = 10, .nowrap = true,
+                                     .color = CUI_COLOR_TEXT_MUTED);
+                        }
+                    } else {
+                        cui_text(ui, "Tab 接受补全 · Esc 忽略", .size = 11,
+                                 .color = CUI_COLOR_TEXT_MUTED);
+                    }
+                    {
+                        np_b6_source_t src;
+                        char line[NP_B6_MAX_LINE];
+                        memset(&src, 0, sizeof src);
+                        snprintf(src.backend, sizeof src.backend, "%s",
+                                 a->llm_prov[a->ai_backend - 5].name);
+                        snprintf(src.model, sizeof src.model, "%s", a->inline_model);
+                        src.ai_used = true;
+                        np_b6_source_line(&src, line, sizeof line);
+                        cui_text(ui, line, .size = 10, .nowrap = true,
+                                 .color = CUI_COLOR_TEXT_MUTED);
+                    }
                     cui_spacer(ui);
                 }
                 if (cui_button(ui, "智能粘贴", .size = CUI_SIZE_SM,
@@ -9658,7 +10397,9 @@ static void np_editor_pane(cui_ctx *ui, notepad *a, np_doc *d) {
             a->inline_done == 0 && a->ai_done == 0 &&
             a->ai_backend >= 5 && a->ai_backend - 5 < a->llm_prov_count &&
             !cui_code_editor_ghost_active(a->ui, d->editor_id) &&
-            time(NULL) - a->inline_last_edit >= a->inline_delay) {
+            /* B6: 连续失败按 streak 指数退避（成功即恢复 inline_delay） */
+            time(NULL) - a->inline_last_edit >=
+                np_b6_backoff_delay(a->inline_delay, a->inline_fail_streak)) {
             np_inline_start(a, d);
         }
 
@@ -10709,12 +11450,18 @@ static void np_dc8_clock(char *buf, size_t cap, void *user)
     struct tm tm;
     (void)user;
     t = time(NULL);
-    if (!t || !localtime_s(&tm, &t))
+    if (!t)
         snprintf(buf, cap, "unknown");
-    else
+    else {
+#if defined(_WIN32)
+        if (localtime_s(&tm, &t)) { snprintf(buf, cap, "unknown"); return; }
+#else
+        if (!localtime_r(&t, &tm)) { snprintf(buf, cap, "unknown"); return; }
+#endif
         snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02d",
                  tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
                  tm.tm_hour, tm.tm_min, tm.tm_sec);
+    }
 }
 
 /* DC8: 把当前 DC2 候选打开为「生成文档」（只读审查会话）。
@@ -11147,6 +11894,224 @@ static void np_cfg_panel(cui_ctx *ui, notepad *a, np_doc *d)
                 }
             }
         }
+        /* DC6: 模块级重构与依赖图（L3 假设，候选·只读，需人工确认） */
+        if (a->cfg.nfuncs > 0) {
+            cui_separator(ui);
+            cui_text(ui, "模块级重构与依赖图（DC6 · L3 模块假设 · 仅作导航）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_text(ui, "多函数聚类 → 文件/模块候选；含调用图、全局/导入、置信度与已知缺口。所有结论均为候选·未确认，需人工审查与测试支撑。",
+                     .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, a->dc6_done ? "重新分析模块" : "分析模块级依赖图",
+                               .size = CUI_SIZE_SM, .icon = CUI_ICON_SPARKLES))
+                    np_dc6_analyze_ui(a);
+                if (a->dc6_done && cui_button(ui, "复制模块上下文", .size = CUI_SIZE_SM))
+                    np_dc6_copy_ctx_ui(a);
+                if (a->dc6_done && cui_button(ui, "回填 AI 用途", .size = CUI_SIZE_SM))
+                    np_dc6_ai_ui(a);
+            }
+            if (a->dc6_done && a->dc6_result.nmodules > 0) {
+                static char dc6_lbl[NP_DC6_MAX_MODULES][NP_DC6_MAX_NAME + 32];
+                const char *tabs[NP_DC6_MAX_MODULES];
+                int mi, sel = a->dc6_sel;
+                for (mi = 0; mi < a->dc6_result.nmodules && mi < NP_DC6_MAX_MODULES; mi++) {
+                    const np_dc6_module_t *m = &a->dc6_result.modules[mi];
+                    snprintf(dc6_lbl[mi], sizeof dc6_lbl[mi], "%s · %d函数 · %d%%",
+                             m->name, m->nmembers, m->conf);
+                    tabs[mi] = dc6_lbl[mi];
+                }
+                if (sel < 0 || sel >= a->dc6_result.nmodules) sel = 0;
+                if (cui_tabs(ui, "dc6-modules", tabs, a->dc6_result.nmodules, &sel))
+                    a->dc6_sel = sel;
+                {
+                    const np_dc6_module_t *m = &a->dc6_result.modules[sel];
+                    char line[400];
+                    int j;
+                    snprintf(line, sizeof line,
+                             "聚类：%s · 置信度 %d/100 · 候选·未确认 · 用途来源：%s",
+                             np_dc6_cluster_name(m->cluster), m->conf,
+                             m->from_ai ? "AI 摘要（未确认）" : "内置事实罗列");
+                    cui_text(ui, line, .size = 10, .nowrap = false);
+                    snprintf(line, sizeof line, "用途摘要：%s", m->purpose);
+                    cui_text(ui, line, .size = 10, .nowrap = false,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    /* 成员函数：点击回跳到 CFG 指令与 Hex */
+                    for (j = 0; j < m->nmembers && j < NP_DC6_MAX_FUNCS; j++) {
+                        const np_dc6_member_t *f = &m->members[j];
+                        snprintf(line, sizeof line, "%s @0x%llX · insn %lu..%lu · conf=%d",
+                                 f->name, (unsigned long long)f->addr,
+                                 (unsigned long)f->start_insn,
+                                 (unsigned long)f->end_insn, f->conf);
+                        if (cui_button(ui, line, .size = CUI_SIZE_SM))
+                            np_dc6_goto_ui(a, sel, j);
+                    }
+                    /* 已知缺口 */
+                    for (j = 0; j < m->ngaps && j < NP_DC6_MAX_GAPS; j++) {
+                        snprintf(line, sizeof line, "缺口 %d：%s", j + 1, m->gaps[j]);
+                        cui_text(ui, line, .size = 10, .nowrap = false,
+                                 .color = CUI_COLOR_WARNING);
+                    }
+                }
+            }
+            if (a->dc6_done && a->dc6_md[0]) {
+                cui_text(ui, a->dc6_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+                if (cui_button(ui, "复制模块级报告", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->dc6_md);
+                    np_toast(a, "已复制模块级报告", "L3 假设，需人工确认", CUI_TONE_INFO);
+                }
+            }
+        }
+        /* DC7: 符号与调试信息融合（强证据优先，候选·只读） */
+        {
+            cui_separator(ui);
+            cui_text(ui, "符号与调试信息融合（DC7 · 已有符号/DWARF/PDB 优先）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_text(ui, "导入外部工具产出的调试名文本（每行 0xADDR NAME [kind] [dwarf|pdb]），与已有符号表、AI 命名融合。冲突时 L1 强证据恒优先，AI 名只作候选别名并列保留。",
+                     .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            if (cui_input(ui, "dc7-debug", a->dc7_debug_text, sizeof a->dc7_debug_text,
+                          .label = "调试名文本（粘贴）")) { /* 输入变化由 CUI 直接写入缓冲 */ }
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "粘贴调试名", .size = CUI_SIZE_SM))
+                    np_dc7_import_ui(a);
+                if (cui_button(ui, "融合证据", .size = CUI_SIZE_SM, .icon = CUI_ICON_SPARKLES))
+                    np_dc7_fuse_ui(a);
+                if (a->dc7_done && cui_button(ui, "复制融合报告", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->dc7_md);
+                    np_toast(a, "已复制融合报告", "来源与置信度并列，可回跳", CUI_TONE_INFO);
+                }
+            }
+            if (a->dc7_done && a->dc7_result.nentries > 0) {
+                static char dc7_lbl[NP_DC7_MAX_ENTRIES][NP_DC7_MAX_NAME + 40];
+                const char *tabs[NP_DC7_MAX_ENTRIES];
+                int ei, sel = a->dc7_sel;
+                for (ei = 0; ei < a->dc7_result.nentries && ei < NP_DC7_MAX_ENTRIES; ei++) {
+                    const np_dc7_entry_t *e = &a->dc7_result.entries[ei];
+                    snprintf(dc7_lbl[ei], sizeof dc7_lbl[ei], "0x%llX %s%s",
+                             (unsigned long long)e->addr, e->chosen_name,
+                             e->conflict ? " ⚠" : "");
+                    tabs[ei] = dc7_lbl[ei];
+                }
+                if (sel < 0 || sel >= a->dc7_result.nentries) sel = 0;
+                if (cui_tabs(ui, "dc7-entries", tabs, a->dc7_result.nentries, &sel))
+                    a->dc7_sel = sel;
+                {
+                    const np_dc7_entry_t *e = &a->dc7_result.entries[sel];
+                    char line[400];
+                    int j;
+                    snprintf(line, sizeof line, "选用：%s（%s · %d/100）%s",
+                             e->chosen_name, np_dc7_source_name(e->chosen_source),
+                             e->chosen_conf, e->conflict ? " · ⚠ 命名冲突" : "");
+                    cui_text(ui, line, .size = 10, .nowrap = false);
+                    if (cui_button(ui, line, .size = CUI_SIZE_SM))
+                        np_dc7_goto_ui(a, sel);
+                    for (j = 0; j < e->nevidence && j < NP_DC7_MAX_ALIASES; j++) {
+                        const np_dc7_evidence_t *ev = &e->ev[j];
+                        snprintf(line, sizeof line, "  %s · %s · %d/100 · %s%s",
+                                 ev->name, np_dc7_source_name(ev->source), ev->conf,
+                                 ev->detail, ev->candidate ? " · 候选" : " · L1");
+                        cui_text(ui, line, .size = 10, .nowrap = false,
+                                 .color = np_dc7_source_is_strong(ev->source) ?
+                                 CUI_COLOR_SUCCESS : CUI_COLOR_TEXT_MUTED);
+                    }
+                }
+            }
+            if (a->dc7_done && a->dc7_md[0]) {
+                cui_text(ui, a->dc7_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        }
+        /* R7: 深度分析器扩展（DC1 扩展项，后端/导入/能力协商，候选·只读） */
+        {
+            cui_separator(ui);
+            cui_text(ui, "深度分析器扩展（R7 · DC1 共用桥接层）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_text(ui, "扩展 DC1 的分析器后端与能力协商；把外部分析器产出的符号/伪代码文本导入为统一候选（复用 @0x offset 锚点可回跳）。不 spawn、不联网、不写回二进制。",
+                     .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+            if (cui_button(ui, "初始化后端注册表", .size = CUI_SIZE_SM))
+                np_r7_init_ui(a);
+            cui_text(ui, "注册后端（name / 能力位 / 置信度）：",
+                     .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+            {
+                int bi;
+                for (bi = 0; bi < a->r7_reg.n && bi < NP_R7_MAX_BACKENDS; bi++) {
+                    const np_r7_backend_t *b = &a->r7_reg.items[bi];
+                    char caps_s[256], line[400];
+                    np_r7_caps_text(b->caps, caps_s, sizeof caps_s);
+                    snprintf(line, sizeof line, "  %s · %s · [%s] · %d/100%s",
+                             b->name, np_dc_backend_name(b->backend), caps_s, b->conf,
+                             b->version[0] ? b->version : "");
+                    cui_text(ui, line, .size = 10, .nowrap = false);
+                }
+            }
+            if (cui_button(ui, "能力协商（符号+伪代码+offset+本地）", .size = CUI_SIZE_SM))
+                np_r7_negotiate_ui(a);
+            if (a->r7_neg_done) {
+                char line[400];
+                if (a->r7_neg.chosen_index >= 0 && a->r7_neg.chosen_index < a->r7_reg.n) {
+                    const np_r7_backend_t *b = &a->r7_reg.items[a->r7_neg.chosen_index];
+                    snprintf(line, sizeof line, "选用后端：%s · %s%s",
+                             b->name, a->r7_neg.ok ? "能力满足" : "能力未完全满足（fail-closed）",
+                             a->r7_neg.missing ? " · 有缺失能力" : "");
+                } else {
+                    snprintf(line, sizeof line, "无可匹配后端（fail-closed）");
+                }
+                cui_text(ui, line, .size = 10, .nowrap = false,
+                         .color = a->r7_neg.ok ? CUI_COLOR_SUCCESS : CUI_COLOR_WARNING);
+            }
+            cui_input(ui, "r7-import", a->r7_import_text, sizeof a->r7_import_text,
+                      .label = "外部分析器输出（粘贴：func NAME @0xADDR / @0xOFF 行）");
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "粘贴输出", .size = CUI_SIZE_SM))
+                    np_r7_paste_ui(a);
+                if (cui_button(ui, "解析导入", .size = CUI_SIZE_SM))
+                    np_r7_import_ui(a);
+                if (a->r7_import_done && cui_button(ui, "复制报告", .size = CUI_SIZE_SM)) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, a->r7_md);
+                    np_toast(a, "已复制 R7 报告", "候选·待确认，需人工审查", CUI_TONE_INFO);
+                }
+            }
+            if (a->r7_import_done && a->r7_result.nfuncs > 0) {
+                static char r7_lbl[NP_R7_MAX_FUNCS][NP_R7_MAX_NAME + 32];
+                const char *tabs[NP_R7_MAX_FUNCS];
+                int fi, sel = a->r7_sel;
+                for (fi = 0; fi < a->r7_result.nfuncs && fi < NP_R7_MAX_FUNCS; fi++) {
+                    const np_r7_func_t *f = &a->r7_result.funcs[fi];
+                    snprintf(r7_lbl[fi], sizeof r7_lbl[fi], "0x%llX %s",
+                             (unsigned long long)f->addr, f->name);
+                    tabs[fi] = r7_lbl[fi];
+                }
+                if (sel < 0 || sel >= a->r7_result.nfuncs) sel = 0;
+                if (cui_tabs(ui, "r7-funcs", tabs, a->r7_result.nfuncs, &sel))
+                    a->r7_sel = sel;
+                {
+                    const np_r7_func_t *f = &a->r7_result.funcs[sel];
+                    char line[400];
+                    int li;
+                    snprintf(line, sizeof line, "函数 0x%llX %s · %d 行%s",
+                             (unsigned long long)f->addr, f->name, f->nlines,
+                             f->truncated ? "（已截断）" : "");
+                    cui_text(ui, line, .size = 10, .nowrap = false);
+                    for (li = 0; li < f->nlines && li < NP_R7_MAX_LINES; li++) {
+                        const np_r7_line_t *ln = &f->lines[li];
+                        if (ln->offset != SIZE_MAX)
+                            snprintf(line, sizeof line, "@0x%llX %s",
+                                     (unsigned long long)ln->offset, ln->text);
+                        else
+                            snprintf(line, sizeof line, "  %s", ln->text);
+                        if (ln->offset != SIZE_MAX && cui_button(ui, line, .size = CUI_SIZE_SM))
+                            np_r7_goto_ui(a, sel, li);
+                        else
+                            cui_text(ui, line, .size = 10, .nowrap = false,
+                                     .color = CUI_COLOR_TEXT_MUTED);
+                    }
+                }
+            }
+            if (a->r7_import_done && a->r7_md[0]) {
+                cui_text(ui, a->r7_md, .size = 10, .nowrap = false,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        }
         /* R5 分析报告（选中函数的只读分析） */
         if (a->rev_done) {
             char md[NP_RA_MAX_OUT];
@@ -11168,6 +12133,292 @@ static void np_cfg_panel(cui_ctx *ui, notepad *a, np_doc *d)
                      .color = CUI_COLOR_TEXT_MUTED);
         }
     }
+}
+
+/* ---- DC6 模块级重构 helpers（L3 假设，候选·只读） ---- */
+/* AI 用途摘要通过剪贴板回填（不联网/spawn），与 DC5 验证回填同模式：
+ * 先复制模块上下文 → 外部 AI → 粘贴摘要 → np_dc6_apply_summary 清洗写入。 */
+
+static void np_dc6_analyze_ui(notepad *a)
+{
+    np_dc6_status_t st;
+    if (a->cfg.nfuncs <= 0) {
+        np_toast(a, "无法分析模块", "请先运行函数边界与 CFG 分析（R3）", CUI_TONE_WARNING);
+        return;
+    }
+    {
+        np_doc *d = np_cur(a);
+        const char *src = (d && d->path[0]) ? d->path : "(current)";
+        st = np_dc6_analyze(&a->cfg, NULL, NULL, 0, NULL, NULL,
+                            src, &a->dc6_result);
+    }
+    if (st != NP_DC6_OK) {
+        np_toast(a, "模块级分析失败", np_dc6_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->dc6_sel = 0;
+    a->dc6_done = true;
+    a->dc6_md[0] = '\0';
+    if (np_dc6_render(&a->dc6_result, a->dc6_md, sizeof a->dc6_md) < 0)
+        a->dc6_md[0] = '\0';
+    np_toast(a, "模块级分析完成", "L3 假设·候选·未确认，需人工审查与测试支撑",
+             CUI_TONE_INFO);
+}
+
+static void np_dc6_copy_ctx_ui(notepad *a)
+{
+    int sel = a->dc6_sel;
+    if (!a->dc6_done || sel < 0 || sel >= a->dc6_result.nmodules) {
+        np_toast(a, "复制失败", "请先分析模块级依赖图", CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc6_build_module_context(&a->dc6_result, sel, a->dc6_ctx,
+                                    sizeof a->dc6_ctx) < 0) {
+        np_toast(a, "复制失败", "上下文构造失败", CUI_TONE_WARNING);
+        return;
+    }
+    if (a->ui) cui_set_clipboard_text(a->ui, a->dc6_ctx);
+    np_toast(a, "已复制模块上下文", "仅含函数名/调用边/符号，无二进制字节；粘贴给 AI 后回填用途",
+             CUI_TONE_INFO);
+}
+
+static void np_dc6_ai_ui(notepad *a)
+{
+    const char *text;
+    np_dc6_status_t st;
+    if (!a->dc6_done || a->dc6_result.nmodules <= 0) {
+        np_toast(a, "回填失败", "请先分析模块级依赖图", CUI_TONE_WARNING);
+        return;
+    }
+    text = a->ui ? cui_get_clipboard_text(a->ui) : NULL;
+    if (!text || !text[0]) {
+        np_toast(a, "回填失败", "剪贴板为空或读取失败", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_dc6_apply_summary(&a->dc6_result, a->dc6_sel, text);
+    if (st != NP_DC6_OK) {
+        np_toast(a, "回填失败", "摘要无效（清洗后为空）", CUI_TONE_WARNING);
+        return;
+    }
+    if (np_dc6_render(&a->dc6_result, a->dc6_md, sizeof a->dc6_md) < 0)
+        a->dc6_md[0] = '\0';
+    np_toast(a, "已回填 AI 用途", "候选·未确认，需人工审查", CUI_TONE_INFO);
+}
+
+static void np_dc6_goto_ui(notepad *a, int module_index, int member_index)
+{
+    const np_dc6_module_t *m;
+    const np_dc6_member_t *f;
+    np_doc *d;
+    size_t off;
+    if (!a->dc6_done || module_index < 0 || module_index >= a->dc6_result.nmodules)
+        return;
+    m = &a->dc6_result.modules[module_index];
+    if (member_index < 0 || member_index >= m->nmembers) return;
+    f = &m->members[member_index];
+    d = np_cur(a);
+    if (!d) return;
+    off = np_disasm_offset_for_insn(a->disasm, f->start_insn);
+    if (off == (size_t)-1) {
+        np_toast(a, "无法回跳", "该成员无对应指令 offset", CUI_TONE_WARNING);
+        return;
+    }
+    {
+        int si = np_disasm_insn_for_offset(a->disasm, off);
+        if (si >= 0) a->disasm_pick = si;
+    }
+    d->hexsel.cursor = off;
+    d->hexsel.start = off;
+    d->hexsel.length = 1;
+    if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, off);
+    np_toast(a, "已跳到模块成员起点", f->name, CUI_TONE_INFO);
+}
+
+/* ---- DC7 符号与调试信息融合 helpers（强证据优先，候选·只读） ---- */
+static void np_dc7_import_ui(notepad *a)
+{
+    const char *text;
+    if (!a->ui) {
+        np_toast(a, "粘贴失败", "UI 不可用", CUI_TONE_WARNING);
+        return;
+    }
+    text = cui_get_clipboard_text(a->ui);
+    if (!text || !text[0]) {
+        np_toast(a, "粘贴失败", "剪贴板为空或读取失败", CUI_TONE_WARNING);
+        return;
+    }
+    snprintf(a->dc7_debug_text, sizeof a->dc7_debug_text, "%s", text);
+    np_toast(a, "已导入调试名文本", "每行 0xADDR NAME [kind] [dwarf|pdb]，点「融合证据」执行",
+             CUI_TONE_INFO);
+}
+
+static void np_dc7_fuse_ui(notepad *a)
+{
+    np_dc7_status_t st;
+    np_doc *d = np_cur(a);
+    const char *src = (d && d->path[0]) ? d->path : "(current)";
+    /* R4 的符号摘要在对话框内局部静态保存；本面板只在有 CFG 时提供 AI
+     * 命名候选（DC1/DC2/DC3），符号表由调试名文本导入承载（不 spawn）。 */
+    st = np_dc7_fuse(NULL, a->dc7_debug_text,
+                     a->dc_done ? &a->dc_result : NULL,
+                     a->dc2_done ? &a->dc2_result : NULL,
+                     NULL, NULL, NULL, src, &a->dc7_result);
+    if (st != NP_DC7_OK) {
+        np_toast(a, "融合失败", np_dc7_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->dc7_sel = 0;
+    a->dc7_done = true;
+    a->dc7_md[0] = '\0';
+    if (np_dc7_render(&a->dc7_result, a->dc7_md, sizeof a->dc7_md) < 0)
+        a->dc7_md[0] = '\0';
+    np_toast(a, "符号融合完成", "L1 强证据优先，AI 名仅作候选别名；来源与置信度并列",
+             CUI_TONE_INFO);
+}
+
+static void np_dc7_goto_ui(notepad *a, int entry_index)
+{
+    const np_dc7_entry_t *e;
+    np_doc *d;
+    size_t off;
+    if (!a->dc7_done || entry_index < 0 || entry_index >= a->dc7_result.nentries)
+        return;
+    e = &a->dc7_result.entries[entry_index];
+    d = np_cur(a);
+    if (!d) return;
+    /* 融合条目的 addr 是虚拟地址；先经 R2 指令地址匹配换算成文件 offset，
+     * 找不到则把地址当文件 offset（仅在合法范围内），否则提示不臆造。 */
+    off = (size_t)e->addr;
+    {
+        size_t ni = a->disasm ? np_disasm_count(a->disasm) : 0, k;
+        int si = -1;
+        for (k = 0; k < ni; k++) {
+            const np_disasm_insn_t *ins = np_disasm_at(a->disasm, k);
+            if (ins && ins->addr == e->addr) { si = (int)k; break; }
+        }
+        if (si >= 0) off = np_disasm_offset_for_insn(a->disasm, (size_t)si);
+        else if (off >= d->file_size) {
+            np_toast(a, "无法回跳", "该条目为虚拟地址且无对应指令 offset", CUI_TONE_WARNING);
+            return;
+        }
+        if (si >= 0) a->disasm_pick = si;
+    }
+    d->hexsel.cursor = off;
+    d->hexsel.start = off;
+    d->hexsel.length = 1;
+    if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, off);
+    np_toast(a, "已跳到符号地址", e->chosen_name, CUI_TONE_INFO);
+}
+
+/* ---- R7 深度分析器扩展 helpers（DC1 扩展项，候选·只读） ---- */
+static void np_r7_init_ui(notepad *a)
+{
+    np_r7_registry_init(&a->r7_reg);
+    /* 预置 DC1 已有的三个后端 + custom 扩展位；能力位为启发式声明，非等价结论 */
+    (void)np_r7_register(&a->r7_reg, "Ghidra-headless", NP_DC_GHIDRA,
+                         NP_R7_CAP_PSEUDOCODE | NP_R7_CAP_SYMBOLS |
+                         NP_R7_CAP_OFFSETMAP | NP_R7_CAP_LOCALONLY,
+                         "", 85, "需 JDK；headless 本地运行");
+    (void)np_r7_register(&a->r7_reg, "rizin", NP_DC_RIZIN,
+                         NP_R7_CAP_PSEUDOCODE | NP_R7_CAP_SYMBOLS |
+                         NP_R7_CAP_OFFSETMAP | NP_R7_CAP_LOCALONLY,
+                         "", 75, "本地；LoongArch 视版本而定");
+    (void)np_r7_register(&a->r7_reg, "retdec", NP_DC_RETDEC,
+                         NP_R7_CAP_PSEUDOCODE | NP_R7_CAP_SYMBOLS,
+                         "", 60, "可能依赖服务，默认不启用");
+    (void)np_r7_register(&a->r7_reg, "custom", NP_DC_CUSTOM,
+                         NP_R7_CAP_PSEUDOCODE | NP_R7_CAP_SYMBOLS |
+                         NP_R7_CAP_OFFSETMAP | NP_R7_CAP_LOCALONLY,
+                         "", 50, "注入式自定义后端，能力由调用方声明");
+    a->r7_neg_done = false;
+    a->r7_import_done = false;
+    a->r7_md[0] = '\0';
+    np_toast(a, "后端注册表已初始化", "Ghidra/rizin/retdec/custom；能力位为启发式声明",
+             CUI_TONE_INFO);
+}
+
+static void np_r7_paste_ui(notepad *a)
+{
+    const char *text;
+    if (!a->ui) { np_toast(a, "粘贴失败", "UI 不可用", CUI_TONE_WARNING); return; }
+    text = cui_get_clipboard_text(a->ui);
+    if (!text || !text[0]) {
+        np_toast(a, "粘贴失败", "剪贴板为空或读取失败", CUI_TONE_WARNING);
+        return;
+    }
+    snprintf(a->r7_import_text, sizeof a->r7_import_text, "%s", text);
+    np_toast(a, "已粘贴分析器输出", "点「解析导入」执行本地导入（不 spawn）", CUI_TONE_INFO);
+}
+
+static void np_r7_negotiate_ui(notepad *a)
+{
+    np_r7_status_t st;
+    if (a->r7_reg.n <= 0) {
+        np_toast(a, "协商失败", "请先初始化后端注册表", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_r7_negotiate(&a->r7_reg,
+                         NP_R7_CAP_PSEUDOCODE | NP_R7_CAP_SYMBOLS |
+                         NP_R7_CAP_OFFSETMAP | NP_R7_CAP_LOCALONLY,
+                         &a->r7_neg);
+    a->r7_neg_done = true;
+    if (st != NP_R7_OK) {
+        np_toast(a, "协商失败", np_r7_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    np_toast(a, a->r7_neg.ok ? "能力协商完成" : "能力部分满足",
+             a->r7_neg.ok ? "所选后端覆盖全部所需能力" : "有缺失能力（fail-closed，不假装支持）",
+             a->r7_neg.ok ? CUI_TONE_INFO : CUI_TONE_WARNING);
+}
+
+static void np_r7_import_ui(notepad *a)
+{
+    np_r7_status_t st;
+    np_doc *d = np_cur(a);
+    const char *src = (d && d->path[0]) ? d->path : "(current)";
+    const char *backend = "custom";
+    if (a->r7_neg_done && a->r7_neg.chosen_index >= 0 &&
+        a->r7_neg.chosen_index < a->r7_reg.n)
+        backend = a->r7_reg.items[a->r7_neg.chosen_index].name;
+    st = np_r7_import(a->r7_import_text, backend, src, &a->r7_result);
+    if (st != NP_R7_OK) {
+        np_toast(a, "导入失败", np_r7_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->r7_sel = 0;
+    a->r7_import_done = true;
+    a->r7_md[0] = '\0';
+    if (np_r7_render(&a->r7_reg,
+                     a->r7_neg_done ? &a->r7_neg : NULL,
+                     &a->r7_result, a->r7_md, sizeof a->r7_md) < 0)
+        a->r7_md[0] = '\0';
+    np_toast(a, "导入完成", "候选·待确认；@0x 行可回跳字节", CUI_TONE_INFO);
+}
+
+static void np_r7_goto_ui(notepad *a, int func_index, int line_index)
+{
+    const np_r7_func_t *f;
+    const np_r7_line_t *ln;
+    np_doc *d;
+    size_t off;
+    if (!a->r7_import_done || func_index < 0 || func_index >= a->r7_result.nfuncs)
+        return;
+    f = &a->r7_result.funcs[func_index];
+    if (line_index < 0 || line_index >= f->nlines) return;
+    ln = &f->lines[line_index];
+    if (ln->offset == SIZE_MAX) return;
+    d = np_cur(a);
+    if (!d) return;
+    off = ln->offset;
+    if (off >= d->file_size) {
+        np_toast(a, "无法回跳", "offset 超出当前文件范围", CUI_TONE_WARNING);
+        return;
+    }
+    d->hexsel.cursor = off;
+    d->hexsel.start = off;
+    d->hexsel.length = 1;
+    if (a->ui) cui_hex_view_goto(a->ui, d->editor_id, off);
+    np_toast(a, "已跳到 offset", f->name, CUI_TONE_INFO);
 }
 
 /* R2 disassembly panel: instruction list with offset/virtual-address, source
@@ -11834,6 +13085,1110 @@ static void np_goto_tex_source(notepad *a, const char *file, int line) {
     }
 }
 
+/* ---- B4 诊断→修复闭环 helpers（多来源聚合 · 候选·只读） ---------------
+ * 诊断日志从剪贴板粘贴或手工输入 → np_b4_parse_log 聚合 → 列表选中 →
+ * 回跳 file:line（复用 np_goto_tex_source）→ 复制修复上下文给 AI →
+ * 粘贴修复建议（编号|文本|理由|置信度）→ np_b4_apply_ai 清洗为候选。
+ * 全程不自动写文件；修复落盘仍走现有 AI Diff / 补丁审查链路。 */
+static void np_b4_aggregate_ui(notepad *a)
+{
+    int added = -1;
+    np_b4_result_init(&a->b4_result);
+    np_b4_fixset_init(&a->b4_fixes);
+    a->b4_md[0] = '\0';
+    if (!a->b4_input[0]) {
+        np_toast(a, "无法聚合", "请先粘贴/输入诊断日志文本", CUI_TONE_WARNING);
+        return;
+    }
+    if (np_b4_parse_log(&a->b4_result, a->b4_input, "manual", &added) != NP_B4_OK) {
+        np_toast(a, "聚合失败", "未解析到有效诊断（需含 file:line 或 error/warning 等）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    np_b4_sort(&a->b4_result);
+    a->b4_sel = 0;
+    a->b4_done = true;
+    if (np_b4_render(&a->b4_result, &a->b4_fixes, a->b4_md, sizeof a->b4_md) < 0)
+        a->b4_md[0] = '\0';
+    np_toast(a, "诊断聚合完成", "候选·只读；选中条目可回跳出错点", CUI_TONE_INFO);
+}
+
+static void np_b4_copy_ctx_ui(notepad *a)
+{
+    if (!a->b4_done || a->b4_result.n <= 0) {
+        np_toast(a, "复制失败", "请先聚合诊断", CUI_TONE_WARNING);
+        return;
+    }
+    if (np_b4_build_context(&a->b4_result, &a->b4_fixes, a->b4_ctx,
+                            sizeof a->b4_ctx) <= 0) {
+        np_toast(a, "复制失败", "上下文构造失败", CUI_TONE_WARNING);
+        return;
+    }
+    if (a->ui) cui_set_clipboard_text(a->ui, a->b4_ctx);
+    np_toast(a, "已复制修复上下文", "逐行格式：编号|修复后文本|理由|置信度；粘贴给 AI 后回填",
+             CUI_TONE_INFO);
+}
+
+static void np_b4_ai_ui(notepad *a)
+{
+    const char *text;
+    np_b4_status_t st;
+    if (!a->b4_done || a->b4_result.n <= 0) {
+        np_toast(a, "回填失败", "请先聚合诊断", CUI_TONE_WARNING);
+        return;
+    }
+    text = a->ui ? cui_get_clipboard_text(a->ui) : NULL;
+    if (!text || !text[0]) {
+        np_toast(a, "回填失败", "剪贴板为空或读取失败", CUI_TONE_WARNING);
+        return;
+    }
+    snprintf(a->b4_ai_text, sizeof a->b4_ai_text, "%s", text);
+    st = np_b4_apply_ai(&a->b4_fixes, &a->b4_result, a->b4_ai_text);
+    if (st != NP_B4_OK) {
+        np_toast(a, "回填失败", "无有效修复候选（检查编号/分隔符格式）", CUI_TONE_WARNING);
+        return;
+    }
+    a->b4_result.ai_used = true;
+    if (np_b4_render(&a->b4_result, &a->b4_fixes, a->b4_md, sizeof a->b4_md) < 0)
+        a->b4_md[0] = '\0';
+    np_toast(a, "已回填修复候选", "候选·未确认，需逐条审查后再应用", CUI_TONE_INFO);
+}
+
+static void np_b4_goto_ui(notepad *a, int diag_index)
+{
+    const np_b4_problem_t *p = np_b4_get(&a->b4_result, diag_index);
+    if (!p) return;
+    if (!p->has_location) {
+        np_toast(a, "无法回跳", "该诊断未解析到文件位置", CUI_TONE_WARNING);
+        return;
+    }
+    np_goto_tex_source(a, p->file, p->line);
+    if (p->column > 0) {
+        np_doc *d = np_cur(a);
+        if (d) cui_code_editor_goto(a->ui, d->editor_id, p->line, p->column);
+    }
+    np_toast(a, "已跳到出错点", p->file, CUI_TONE_INFO);
+}
+
+static void np_b4_copy_report_ui(notepad *a)
+{
+    if (!a->b4_done) {
+        np_toast(a, "复制失败", "请先聚合诊断", CUI_TONE_WARNING);
+        return;
+    }
+    if (!a->b4_md[0]) {
+        if (np_b4_render(&a->b4_result, &a->b4_fixes, a->b4_md, sizeof a->b4_md) < 0)
+            a->b4_md[0] = '\0';
+    }
+    if (a->ui) cui_set_clipboard_text(a->ui, a->b4_md);
+    np_toast(a, "已复制诊断报告", "候选·待确认；修复写入须走 AI Diff / 补丁审查",
+             CUI_TONE_INFO);
+}
+
+static void np_b4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    (void)d;
+    cui_scroll(ui, "np-b4-scroll") {
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_text(ui, "诊断 → 修复闭环（B4 · 多来源聚合 · 候选·只读）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+                a->show_b4 = false;
+                return;
+            }
+        }
+        cui_text(ui, "把编译错误/语法检查/搜索结果日志粘贴进来，解析为结构化诊断；选中条目可回跳出错点，复制上下文给 AI 后回填修复候选。所有结论候选·未确认，修复写入仍走 AI Diff / 补丁审查。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+
+        cui_separator(ui);
+        if (cui_input(ui, "b4-input", a->b4_input, sizeof a->b4_input,
+                      .label = "诊断日志（粘贴，每行一条）")) { }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "粘贴诊断日志", .size = CUI_SIZE_SM)) {
+                const char *text = cui_get_clipboard_text(ui);
+                if (text && text[0]) {
+                    snprintf(a->b4_input, sizeof a->b4_input, "%s", text);
+                    np_toast(a, "已粘贴", "点「聚合诊断」解析为结构化列表", CUI_TONE_INFO);
+                } else np_toast(a, "粘贴失败", "剪贴板为空", CUI_TONE_WARNING);
+            }
+            if (cui_button(ui, a->b4_done ? "重新聚合" : "聚合诊断",
+                           .size = CUI_SIZE_SM, .icon = CUI_ICON_SPARKLES))
+                np_b4_aggregate_ui(a);
+        }
+
+        if (a->b4_done && a->b4_result.n > 0) {
+            cui_separator(ui);
+            {
+                char hdr[160];
+                snprintf(hdr, sizeof hdr, "诊断清单：%d 条（去重 %d · 无位置 %d · 截断 %s）",
+                         a->b4_result.n, a->b4_result.n_duplicates,
+                         a->b4_result.n_no_location,
+                         a->b4_result.truncated ? "是" : "否");
+                cui_text(ui, hdr, .size = 11, .font = CUI_FONT_MEDIUM);
+            }
+            {
+                int i;
+                for (i = 0; i < a->b4_result.n && i < NP_B4_MAX_PROBLEMS; ++i) {
+                    const np_b4_problem_t *p = &a->b4_result.items[i];
+                    char row[420];
+                    if (p->has_location)
+                        snprintf(row, sizeof row, "[%d] %s · %s:%d%s%d · %s%s%s",
+                                 i, np_b4_severity_name(p->severity),
+                                 p->file[0] ? p->file : "?", p->line,
+                                 p->column > 0 ? ":" : "", p->column,
+                                 p->code[0] ? p->code : "", p->code[0] ? " · " : "",
+                                 p->message);
+                    else
+                        snprintf(row, sizeof row, "[%d] %s · %s%s%s", i,
+                                 np_b4_severity_name(p->severity),
+                                 p->code[0] ? p->code : "", p->code[0] ? " · " : "",
+                                 p->message);
+                    cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                        if (cui_button(ui, row, .size = CUI_SIZE_SM)) {
+                            a->b4_sel = i;
+                            np_b4_goto_ui(a, i);
+                        }
+                        if (p->has_location && cui_button(ui, "跳转", .size = CUI_SIZE_SM))
+                            np_b4_goto_ui(a, i);
+                    }
+                }
+            }
+
+            cui_separator(ui);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "复制修复上下文", .size = CUI_SIZE_SM))
+                    np_b4_copy_ctx_ui(a);
+                if (cui_button(ui, "粘贴并回填 AI 修复", .size = CUI_SIZE_SM,
+                               .icon = CUI_ICON_SPARKLES))
+                    np_b4_ai_ui(a);
+                if (cui_button(ui, "复制诊断报告", .size = CUI_SIZE_SM))
+                    np_b4_copy_report_ui(a);
+            }
+
+            if (a->b4_fixes.n > 0) {
+                char fh[96];
+                int j;
+                snprintf(fh, sizeof fh, "修复候选：%d 条（拒绝 %d · 候选·未确认）",
+                         a->b4_fixes.n, a->b4_fixes.n_rejected);
+                cui_text(ui, fh, .size = 11, .font = CUI_FONT_MEDIUM);
+                for (j = 0; j < a->b4_fixes.n && j < NP_B4_MAX_FIXES; ++j) {
+                    const np_b4_fix_t *fx = &a->b4_fixes.items[j];
+                    char line[NP_B4_MAX_FIXTEXT + 64];
+                    snprintf(line, sizeof line, "#%d · 置信度 %d · %s · 理由：%s",
+                             fx->problem_index, fx->conf, fx->fixed_text, fx->reason);
+                    cui_text(ui, line, .size = 10, .nowrap = false);
+                }
+            }
+        } else if (a->b4_done) {
+            cui_text(ui, "未解析到有效诊断，请检查日志格式。", .size = 11,
+                     .color = CUI_COLOR_TEXT_MUTED);
+        }
+    }
+}
+
+/* ---- C2 本地 Agent 会话化 helpers（多轮 + 写门禁 + 变更回读） ----------
+ * 会话编排是模型层；实际命令执行仍由现有 AI 面板/CLI worker 负责。
+ * 本面板让用户显式建立多轮会话、追加消息/工具步骤、登记写请求（白名单
+ * 门禁 fail-closed）、保存/加载会话快照、取消会话；全程候选·只读。 */
+static void np_agent_session_dir(char *out, size_t cap)
+{
+    char dir[NP_PATH_CAP];
+    np_config_dir(dir, sizeof dir);
+    snprintf(out, cap, "%s/agent-sessions", dir);
+}
+
+static void np_agent_refresh_md(notepad *a)
+{
+    if (np_ag_render(&a->agent_sess, a->agent_md, sizeof a->agent_md) < 0)
+        a->agent_md[0] = '\0';
+}
+
+static void np_agent_new_ui(notepad *a)
+{
+    char dir[NP_PATH_CAP];
+    const char *id = a->agent_id[0] ? a->agent_id : "agent-1";
+    const char *allow = a->agent_allow[0] ? a->agent_allow : NULL;
+    np_agent_session_dir(dir, sizeof dir);
+    np_ag_session_init(&a->agent_sess, id, "cli", "", dir);
+    if (allow) np_ag_set_write_allow(&a->agent_sess, allow);
+    a->agent_done = true;
+    a->agent_input[0] = '\0';
+    np_agent_refresh_md(a);
+    np_toast(a, "会话已创建", "多轮·候选·只读；写请求需白名单门禁", CUI_TONE_INFO);
+}
+
+static void np_agent_send_ui(notepad *a)
+{
+    np_ag_status_t st;
+    if (!a->agent_done) {
+        np_toast(a, "发送失败", "请先创建会话", CUI_TONE_WARNING);
+        return;
+    }
+    if (!a->agent_input[0]) {
+        np_toast(a, "发送失败", "请输入本轮内容", CUI_TONE_WARNING);
+        return;
+    }
+    if (np_ag_begin_turn(&a->agent_sess) < 0) {
+        np_toast(a, "无法开始新轮", "轮次已满或会话已取消", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_ag_add(&a->agent_sess, NP_AG_ROLE_USER, a->agent_input, NULL);
+    if (st != NP_AG_OK) {
+        np_toast(a, "发送失败", np_ag_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->agent_input[0] = '\0';
+    np_agent_refresh_md(a);
+    np_toast(a, "已追加到会话", "可用「复制会话上下文」交给本地 CLI / AI 处理",
+             CUI_TONE_INFO);
+}
+
+static void np_agent_step_ui(notepad *a)
+{
+    np_ag_status_t st;
+    if (!a->agent_done) {
+        np_toast(a, "失败", "请先创建会话", CUI_TONE_WARNING);
+        return;
+    }
+    if (!a->agent_input[0]) {
+        np_toast(a, "失败", "请输入步骤描述（例如：检查授权）", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_ag_add_step(&a->agent_sess, a->agent_input, "候选工具步骤", NP_AG_STEP_PENDING);
+    if (st != NP_AG_OK) {
+        np_toast(a, "添加步骤失败", np_ag_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->agent_input[0] = '\0';
+    np_agent_refresh_md(a);
+    np_toast(a, "工具步骤已添加", "状态 PENDING，可由外部执行后回填", CUI_TONE_INFO);
+}
+
+static void np_agent_write_ui(notepad *a)
+{
+    np_ag_write_t w;
+    np_ag_status_t st;
+    if (!a->agent_done) {
+        np_toast(a, "失败", "请先创建会话", CUI_TONE_WARNING);
+        return;
+    }
+    if (!a->agent_input[0]) {
+        np_toast(a, "失败", "请输入相对路径（需在写白名单内）", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_ag_request_write(&a->agent_sess, a->agent_input, 0, &w);
+    if (st != NP_AG_OK) {
+        np_toast(a, "写请求被拒", np_ag_write_state_name(w.state), CUI_TONE_WARNING);
+        return;
+    }
+    a->agent_input[0] = '\0';
+    np_agent_refresh_md(a);
+    np_toast(a, "写请求已登记", "门禁通过·候选·待审查；落盘须走补丁审查",
+             CUI_TONE_INFO);
+}
+
+static void np_agent_save_ui(notepad *a)
+{
+    char dir[NP_PATH_CAP];
+    if (!a->agent_done) {
+        np_toast(a, "保存失败", "请先创建会话", CUI_TONE_WARNING);
+        return;
+    }
+    np_agent_session_dir(dir, sizeof dir);
+    if (np_ag_save(&a->agent_sess, dir) != NP_AG_OK) {
+        np_toast(a, "保存失败", "会话目录不可写", CUI_TONE_WARNING);
+        return;
+    }
+    np_toast(a, "会话已保存", dir, CUI_TONE_INFO);
+}
+
+static void np_agent_load_ui(notepad *a)
+{
+    char dir[NP_PATH_CAP];
+    const char *id = a->agent_id[0] ? a->agent_id : "agent-1";
+    np_agent_session_dir(dir, sizeof dir);
+    if (np_ag_load(&a->agent_sess, dir, id) != NP_AG_OK) {
+        np_toast(a, "加载失败", "会话不存在或快照损坏（fail-closed）", CUI_TONE_WARNING);
+        return;
+    }
+    a->agent_done = true;
+    np_agent_refresh_md(a);
+    np_toast(a, "会话已加载", id, CUI_TONE_INFO);
+}
+
+static void np_agent_cancel_ui(notepad *a)
+{
+    if (!a->agent_done) {
+        np_toast(a, "失败", "请先创建会话", CUI_TONE_WARNING);
+        return;
+    }
+    np_ag_cancel(&a->agent_sess);
+    np_agent_refresh_md(a);
+    np_toast(a, "会话已取消", "后续消息/写请求将被 fail-closed 拒绝", CUI_TONE_INFO);
+}
+
+static void np_agent_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    (void)d;
+    cui_scroll(ui, "np-agent-scroll") {
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_text(ui, "本地 Agent 会话（C2 · 多轮 + 写门禁 + 变更回读）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+                a->show_agent = false;
+                return;
+            }
+        }
+        cui_text(ui, "把一次性 CLI 升级为多轮会话：消息/工具步骤显式化、写请求白名单门禁、会话快照可持久化。会话编排只读，实际执行仍由现有 AI 面板负责；所有结论候选·未确认。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+
+        cui_separator(ui);
+        if (cui_input(ui, "agent-id", a->agent_id, sizeof a->agent_id,
+                      .label = "会话 ID")) { }
+        if (cui_input(ui, "agent-allow", a->agent_allow, sizeof a->agent_allow,
+                      .label = "写白名单（逗号分隔相对目录，空=全拒）")) { }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "新建会话", .size = CUI_SIZE_SM))
+                np_agent_new_ui(a);
+            if (cui_button(ui, "保存会话", .size = CUI_SIZE_SM))
+                np_agent_save_ui(a);
+            if (cui_button(ui, "加载会话", .size = CUI_SIZE_SM))
+                np_agent_load_ui(a);
+        }
+
+        if (!a->agent_done) {
+            cui_text(ui, "尚未创建会话。填会话 ID 与写白名单后点「新建会话」，或从快照加载。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            return;
+        }
+
+        cui_separator(ui);
+        {
+            char hdr[192];
+            snprintf(hdr, sizeof hdr, "会话 %s · %d 轮 / %d 消息 / %d 步骤 / %d 写请求%s",
+                     a->agent_sess.id, a->agent_sess.nturns, a->agent_sess.nmsgs,
+                     a->agent_sess.nsteps, a->agent_sess.nwrites,
+                     a->agent_sess.cancelled ? " · 已取消" : "");
+            cui_text(ui, hdr, .size = 11, .font = CUI_FONT_MEDIUM);
+        }
+        if (cui_input(ui, "agent-input", a->agent_input, sizeof a->agent_input,
+                      .label = "本轮内容 / 步骤描述 / 写路径")) { }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "发送消息（新轮）", .size = CUI_SIZE_SM))
+                np_agent_send_ui(a);
+            if (cui_button(ui, "加工具步骤", .size = CUI_SIZE_SM))
+                np_agent_step_ui(a);
+            if (cui_button(ui, "登记写请求", .size = CUI_SIZE_SM))
+                np_agent_write_ui(a);
+            if (cui_button(ui, "取消会话", .size = CUI_SIZE_SM))
+                np_agent_cancel_ui(a);
+        }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "复制会话上下文", .size = CUI_SIZE_SM)) {
+                char ctx[NP_AG_MAX_CTX];
+                if (np_ag_build_context(&a->agent_sess, ctx, sizeof ctx) > 0) {
+                    if (a->ui) cui_set_clipboard_text(a->ui, ctx);
+                    np_toast(a, "已复制会话上下文", "多轮/步骤/写请求门禁提示；交给本地 CLI 或 AI",
+                             CUI_TONE_INFO);
+                }
+            }
+            if (cui_button(ui, "复制会话报告", .size = CUI_SIZE_SM)) {
+                if (a->ui) cui_set_clipboard_text(a->ui, a->agent_md);
+                np_toast(a, "已复制会话报告", "候选·待确认", CUI_TONE_INFO);
+            }
+        }
+
+        cui_separator(ui);
+        {
+            int i;
+            for (i = 0; i < a->agent_sess.nmsgs && i < NP_AG_MAX_MSGS; ++i) {
+                const np_ag_msg_t *m = &a->agent_sess.msgs[i];
+                char line[NP_AG_MAX_TEXT + 64];
+                snprintf(line, sizeof line, "[轮%d] %s%s%s",
+                         m->turn, np_ag_role_name(m->role),
+                         m->tool_id[0] ? " (" : "", m->tool_id[0] ? m->tool_id : "");
+                cui_text(ui, line, .size = 11, .font = CUI_FONT_MEDIUM);
+                cui_text(ui, m->text, .size = 10, .nowrap = false);
+            }
+            for (i = 0; i < a->agent_sess.nsteps && i < NP_AG_MAX_STEPS; ++i) {
+                const np_ag_step_t *st = &a->agent_sess.steps[i];
+                char line[NP_AG_MAX_TAG + NP_AG_MAX_REASON + 32];
+                snprintf(line, sizeof line, "步骤 %d [%d] %s · %s",
+                         i, st->status, st->title, st->detail);
+                cui_text(ui, line, .size = 10, .nowrap = false);
+            }
+            for (i = 0; i < a->agent_sess.nwrites && i < NP_AG_MAX_WRITES; ++i) {
+                const np_ag_write_t *w = &a->agent_sess.writes[i];
+                char line[NP_AG_MAX_PATH + NP_AG_MAX_REASON + 48];
+                snprintf(line, sizeof line, "写 %s → %s (rev %llu) %s",
+                         w->path, np_ag_write_state_name(w->state),
+                         (unsigned long long)w->base_revision, w->reason);
+                cui_text(ui, line, .size = 10, .nowrap = false);
+            }
+        }
+    }
+}
+
+/* ---- T8 审计、许可与回滚 helpers（版本链 + 许可分级 + 候选·只读） -------
+ * 账本只记本地元数据；停用/回滚的实际副作用经注入回调，UI 明确候选边界。 */
+static void np_t8_clock(char *buf, size_t cap, void *user)
+{
+    time_t now = time(NULL);
+    struct tm tmv;
+    bool got = false;
+    (void)user;
+#if defined(_WIN32)
+    got = (now != 0) && (localtime_s(&tmv, &now) == 0);
+#else
+    { struct tm *lt = now ? localtime_r(&now, &tmv) : NULL; got = (lt != NULL); }
+#endif
+    if (got)
+        snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d:%02d",
+                 tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                 tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    else
+        snprintf(buf, cap, "%lld", (long long)now);
+}
+
+static void np_t8_ledger_path(char *out, size_t cap)
+{
+    char dir[NP_PATH_CAP];
+    np_config_dir(dir, sizeof dir);
+    snprintf(out, cap, "%s/audit-ledger.ini", dir);
+}
+
+/* 注入的工具副作用回调桩：本面板没有真实安装器，只记录"外部生效"标记，
+ * 不删文件/不 spawn。真实停用由调用方（工具链）注入其自身回调。 */
+static bool np_t8_tool_stub(const char *tool_id, const char *version, void *user)
+{
+    notepad *a = (notepad *)user;
+    (void)tool_id;
+    (void)version;
+    if (a) a->t8_applied = true;
+    return true;
+}
+
+static void np_t8_refresh_md(notepad *a)
+{
+    if (np_t8_render(&a->t8_ledger, a->t8_md, sizeof a->t8_md) < 0)
+        a->t8_md[0] = '\0';
+}
+
+static void np_t8_record_ui(notepad *a)
+{
+    np_t8_version_t v;
+    np_t8_status_t st;
+    if (!a->t8_tool[0] || !a->t8_ver[0]) {
+        np_toast(a, "记录失败", "请填写工具 ID 与版本", CUI_TONE_WARNING);
+        return;
+    }
+    memset(&v, 0, sizeof v);
+    snprintf(v.version, sizeof v.version, "%s", a->t8_ver);
+    snprintf(v.license, sizeof v.license, "%s", a->t8_license);
+    snprintf(v.source, sizeof v.source, "%s", a->t8_source);
+    snprintf(v.sha256, sizeof v.sha256, "%s", a->t8_sha);
+    snprintf(v.install_cmd, sizeof v.install_cmd, "%s", a->t8_cmd);
+    st = np_t8_add_version(&a->t8_ledger, a->t8_tool, &v, np_t8_clock, a);
+    if (st != NP_T8_OK) {
+        np_toast(a, "记录被拒", np_t8_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    np_t8_refresh_md(a);
+    np_toast(a, "版本已记录", "许可分级后入账；来源/哈希/命令均为本地元数据",
+             CUI_TONE_INFO);
+}
+
+static void np_t8_disable_ui(notepad *a)
+{
+    np_t8_status_t st;
+    if (!a->t8_tool[0]) {
+        np_toast(a, "失败", "请填写工具 ID", CUI_TONE_WARNING);
+        return;
+    }
+    a->t8_applied = false;
+    st = np_t8_disable(&a->t8_ledger, a->t8_tool, np_t8_tool_stub, a, &a->t8_applied);
+    if (st != NP_T8_OK) {
+        np_toast(a, "停用失败", np_t8_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    np_t8_refresh_md(a);
+    np_toast(a, "已标记停用", a->t8_applied ? "注入回调已确认" : "仅账本标记（未注入回调）",
+             CUI_TONE_INFO);
+}
+
+static void np_t8_plan_ui(notepad *a)
+{
+    np_t8_status_t st;
+    if (!a->t8_tool[0]) {
+        np_toast(a, "失败", "请填写工具 ID", CUI_TONE_WARNING);
+        return;
+    }
+    st = np_t8_plan_rollback(&a->t8_ledger, a->t8_tool, &a->t8_plan);
+    if (st != NP_T8_OK) {
+        np_toast(a, "计划失败", np_t8_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    np_toast(a, a->t8_plan.executable ? "回滚候选已生成" : "无可用回滚",
+             a->t8_plan.executable ? "候选·未执行；按乐观锁校验后再应用" : a->t8_plan.reason,
+             a->t8_plan.executable ? CUI_TONE_INFO : CUI_TONE_WARNING);
+}
+
+static void np_t8_apply_ui(notepad *a)
+{
+    np_t8_status_t st;
+    if (!a->t8_plan.executable || !a->t8_plan.candidate) {
+        np_toast(a, "应用失败", "请先生成可执行的回滚候选", CUI_TONE_WARNING);
+        return;
+    }
+    a->t8_applied = false;
+    st = np_t8_apply_rollback(&a->t8_ledger, &a->t8_plan, np_t8_tool_stub, a, &a->t8_applied);
+    if (st != NP_T8_OK) {
+        np_toast(a, "回滚失败", np_t8_status_name(st), CUI_TONE_WARNING);
+        return;
+    }
+    a->t8_plan.executable = false;   /* 已消费，避免旧计划重复应用 */
+    np_t8_refresh_md(a);
+    np_toast(a, "回滚已提交", "账本已回退并留审计；外部版本切换由调用方完成",
+             CUI_TONE_INFO);
+}
+
+static void np_t8_save_ui(notepad *a)
+{
+    char path[NP_PATH_CAP];
+    np_t8_ledger_path(path, sizeof path);
+    if (np_t8_save(&a->t8_ledger, path) != NP_T8_OK) {
+        np_toast(a, "保存失败", "账本目录不可写", CUI_TONE_WARNING);
+        return;
+    }
+    np_toast(a, "账本已保存", path, CUI_TONE_INFO);
+}
+
+static void np_t8_load_ui(notepad *a)
+{
+    char path[NP_PATH_CAP];
+    np_t8_ledger_path(path, sizeof path);
+    if (np_t8_load(&a->t8_ledger, path) != NP_T8_OK) {
+        np_toast(a, "加载失败", "账本不存在或损坏（fail-closed，原账本未改）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    a->t8_plan.executable = false;
+    np_t8_refresh_md(a);
+    np_toast(a, "账本已加载", path, CUI_TONE_INFO);
+}
+
+static void np_t8_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    (void)d;
+    cui_scroll(ui, "np-t8-scroll") {
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_text(ui, "审计 · 许可 · 回滚（T8 · 版本链 + 许可分级 + 候选·只读）",
+                     .size = 13, .font = CUI_FONT_MEDIUM);
+            if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+                a->show_t8 = false;
+                return;
+            }
+        }
+        cui_text(ui, "记录工具来源/哈希/版本/命令与许可证，未知或禁止许可默认拒绝入账；"
+                     "一键停用只改账本，回滚先出候选计划、经乐观锁校验后由注入回调执行。"
+                     "二进制不上传，本面板不删文件/不联网。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+
+        cui_separator(ui);
+        if (cui_input(ui, "t8-tool", a->t8_tool, sizeof a->t8_tool, .label = "工具 ID")) { }
+        if (cui_input(ui, "t8-ver", a->t8_ver, sizeof a->t8_ver, .label = "版本")) { }
+        if (cui_input(ui, "t8-license", a->t8_license, sizeof a->t8_license,
+                      .label = "许可证（MIT/Apache/GPL/SSPL…）")) { }
+        if (cui_input(ui, "t8-source", a->t8_source, sizeof a->t8_source,
+                      .label = "下载源 URL / 本地路径")) { }
+        if (cui_input(ui, "t8-sha", a->t8_sha, sizeof a->t8_sha, .label = "SHA-256")) { }
+        if (cui_input(ui, "t8-cmd", a->t8_cmd, sizeof a->t8_cmd,
+                      .label = "安装命令（不含密钥）")) { }
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "记录安装版本", .size = CUI_SIZE_SM)) np_t8_record_ui(a);
+            if (cui_button(ui, "一键停用", .size = CUI_SIZE_SM)) np_t8_disable_ui(a);
+            if (cui_button(ui, "保存账本", .size = CUI_SIZE_SM)) np_t8_save_ui(a);
+            if (cui_button(ui, "加载账本", .size = CUI_SIZE_SM)) np_t8_load_ui(a);
+        }
+
+        cui_separator(ui);
+        {
+            char hdr[192];
+            snprintf(hdr, sizeof hdr, "账本 %s · %d 工具 / %d 审计事件",
+                     a->t8_ledger.source, a->t8_ledger.n, a->t8_ledger.naudit);
+            cui_text(ui, hdr, .size = 11, .font = CUI_FONT_MEDIUM);
+        }
+        {
+            int i, j;
+            for (i = 0; i < a->t8_ledger.n; ++i) {
+                const np_t8_tool_t *t = &a->t8_ledger.tools[i];
+                char line[NP_T8_MAX_ID + 128];
+                snprintf(line, sizeof line, "%s · %s · v%d 版本", t->id,
+                         np_t8_state_name(t->state), t->n);
+                cui_text(ui, line, .size = 11, .font = CUI_FONT_MEDIUM);
+                for (j = 0; j < t->n; ++j) {
+                    const np_t8_version_t *v = &t->versions[j];
+                    char vline[NP_T8_MAX_TEXT + 96];
+                    snprintf(vline, sizeof vline, "  v%s [%s]%s · %s · SHA %s · 源 %s",
+                             v->version, np_t8_license_name(v->license_level),
+                             (j == t->current) ? " ← 当前" : "",
+                             v->candidate ? "AI/外部声明" : "白名单核实",
+                             v->sha256[0] ? v->sha256 : "(无)",
+                             v->source[0] ? v->source : "(未知)");
+                    cui_text(ui, vline, .size = 10, .nowrap = false);
+                }
+            }
+        }
+
+        cui_separator(ui);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "生成回滚候选", .size = CUI_SIZE_SM)) np_t8_plan_ui(a);
+            if (cui_button(ui, "应用回滚（注入回调）", .size = CUI_SIZE_SM)) np_t8_apply_ui(a);
+            if (cui_button(ui, "复制审计报告", .size = CUI_SIZE_SM)) {
+                if (a->ui) cui_set_clipboard_text(a->ui, a->t8_md);
+                np_toast(a, "已复制审计报告", "候选·待确认", CUI_TONE_INFO);
+            }
+        }
+        if (a->t8_plan.tool[0]) {
+            char p[NP_T8_MAX_TEXT + 64];
+            snprintf(p, sizeof p, "回滚候选：%s  %s → %s · %s",
+                     a->t8_plan.tool, a->t8_plan.from_version, a->t8_plan.to_version,
+                     a->t8_plan.executable ? "可执行" : "不可执行");
+            cui_text(ui, p, .size = 10, .nowrap = false);
+            cui_text(ui, a->t8_plan.reason, .size = 10, .nowrap = false,
+                     .color = CUI_COLOR_TEXT_MUTED);
+        }
+
+        cui_separator(ui);
+        {
+            int i;
+            for (i = 0; i < a->t8_ledger.naudit; ++i) {
+                const np_t8_audit_t *au = np_t8_audit_at(&a->t8_ledger, i);
+                char line[NP_T8_MAX_TEXT + 96];
+                if (!au) continue;
+                snprintf(line, sizeof line, "[%s] %s / %s：%s", au->timestamp,
+                         au->action, au->tool, au->detail);
+                cui_text(ui, line, .size = 10, .nowrap = false);
+            }
+        }
+    }
+}
+
+/* ============================== C4: 持久化 AI 时间线 =========================== */
+
+/* 检查点目录：config_dir/c4-checkpoints（与草稿恢复同一风格）。 */
+static void np_c4_ckpt_dir_of(notepad *a, char *out, size_t cap) {
+    char dir[NP_PATH_CAP];
+    (void)a;
+    np_config_dir(dir, sizeof dir);
+#ifdef _WIN32
+    snprintf(out, cap, "%s\\c4-checkpoints", dir);
+#else
+    snprintf(out, cap, "%s/c4-checkpoints", dir);
+#endif
+}
+
+/* AI 写回前抓改前检查点：replace/splice 都会就地改写 d->text，必须先拷贝。
+ * 记录语义是「写回尝试前的检查点」——即使随后写入失败，该时刻的文档状态
+ * 依然真实（快照与 revision/hash 并列，回滚不依赖事件成功与否）。 */
+static void np_c4_capture(notepad *a, np_doc *d, const char *source,
+                          const char *action) {
+    if (!d || d->is_hex) return;
+    char ckpt_dir[NP_PATH_CAP];
+    np_c4_ckpt_dir_of(a, ckpt_dir, sizeof ckpt_dir);
+    static char before[NP_C4_SNAP_MAX + 1];      /* 1MB+1，static 避 MSVC 栈 */
+    const char *src = NULL;
+    size_t n = (size_t)d->len;
+    if (d->text && d->len > 0 && d->len <= NP_C4_SNAP_MAX) {
+        memcpy(before, d->text, n);
+        before[n] = '\0';
+        src = before;
+    }
+    (void)np_c4_record(&a->c4_tl, ckpt_dir,
+                       d->path[0] ? np_base(d->path) : "未命名",
+                       d->uid, source, action, d->content_rev, src, n,
+                       (long)time(NULL));
+}
+
+/* 回到检查点：fail-closed（uid 不匹配 / 无快照 / 文件缺失 / 超限均拒绝）。
+ * 回滚前先自动记当前状态，保证可以再滚回来；恢复走 np_splice（进编辑器
+ * undo 链，Ctrl+Z 可撤销本次回滚）。 */
+static void np_c4_restore_ui(notepad *a, np_doc *d, const np_c4_entry_t *e) {
+    char ckpt_dir[NP_PATH_CAP];
+    if (!d || d->is_hex) {
+        np_toast(a, "无法恢复", "时间线恢复需要文本文档", CUI_TONE_WARNING);
+        return;
+    }
+    if (d->uid != e->uid) {
+        np_toast(a, "文档不匹配", "该检查点属于其他标签页，切到对应文档后再试",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    np_c4_ckpt_dir_of(a, ckpt_dir, sizeof ckpt_dir);
+    static char buf[NP_C4_SNAP_MAX + 1];
+    size_t n = 0;
+    if (!np_c4_checkpoint_load(e, ckpt_dir, buf, sizeof buf, &n)) {
+        np_toast(a, "快照不可用", "检查点缺失或已被清理（仅可追溯，不可回滚）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    np_c4_capture(a, d, "C4", "回滚前自动检查点");
+    np_splice(a, d, 0, d->len, buf, n);
+    np_toast(a, "已回到检查点", "撤销栈可回退；本次回滚已记入时间线",
+             CUI_TONE_SUCCESS);
+}
+
+static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
+    char line[256];
+    if (!a) return;
+    cui_scroll(ui, "np-c4-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_c4 = false;
+            return;
+        }
+        cui_text(ui, "AI 时间线（C4 · revision+快照并列 · 可搜索可回滚）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "AI 面板 / C1 改写 / 补丁审查写回前自动记录检查点；"
+                     "快照存于配置目录 c4-checkpoints，重启后仍可回滚。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        cui_input(ui, "搜索（文档/来源/动作）", a->c4_query, sizeof a->c4_query,
+                  .width = CUI_FILL);
+        cui_separator(ui);
+
+        int hits[NP_C4_MAX];
+        int nh = np_c4_search(&a->c4_tl, a->c4_query, hits, NP_C4_MAX);
+        if (nh == 0) {
+            cui_text(ui, a->c4_tl.n == 0 ? "暂无 AI 时间线事件。"
+                                         : "无匹配条目。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+        } else {
+            if (a->c4_sel >= a->c4_tl.n) a->c4_sel = -1;
+            for (int k = 0; k < nh; k++) {
+                int i = hits[k];
+                const np_c4_entry_t *e = &a->c4_tl.e[i];
+                char tbuf[8];
+                {
+                    time_t tt = (time_t)e->ts;
+                    struct tm tmv;
+                    if (localtime_s(&tmv, &tt) == 0)
+                        snprintf(tbuf, sizeof tbuf, "%02d:%02d", tmv.tm_hour,
+                                 tmv.tm_min);
+                    else
+                        snprintf(tbuf, sizeof tbuf, "--:--");
+                }
+                snprintf(line, sizeof line, "%s%s %s · %s (rev=%ld)",
+                         e->ckpt[0] ? "●" : "○", tbuf, e->source,
+                         e->doc_name, e->rev_before);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, line, .size = CUI_SIZE_SM,
+                                   .selected = a->c4_sel == i)) {
+                        a->c4_sel = (a->c4_sel == i) ? -1 : i;
+                    }
+                }
+                if (a->c4_sel == i) {
+                    snprintf(line, sizeof line, "动作：%s%s",
+                             e->action[0] ? e->action : "（无描述）",
+                             e->before_len >= 0 ? "" : "");
+                    cui_text(ui, line, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+                    snprintf(line, sizeof line, "长度 %ld · 指纹 %s · %s",
+                             e->before_len,
+                             e->hash16[0] ? e->hash16 : "无",
+                             e->ckpt[0] ? "有快照" : "无快照");
+                    cui_text(ui, line, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED);
+                    if (e->ckpt[0] &&
+                        cui_button(ui, "回到此检查点", .size = CUI_SIZE_SM,
+                                   .selected = false))
+                        np_c4_restore_ui(a, d, e);
+                }
+            }
+            snprintf(line, sizeof line, "共 %d 条 · 显示 %d 条（●=有快照 ○=仅记录）",
+                     a->c4_tl.n, nh);
+            cui_text(ui, line, .size = 10, .color = CUI_COLOR_TEXT_MUTED);
+        }
+    }
+}
+
+/* ============================== C1: 文档专属智能 =========================== */
+/* 按当前文档类型确定面板模式（打开时调用一次）。 */
+static void np_c1_scan_ui(notepad *a, np_doc *d)
+{
+    const char *text;
+    int len;
+    if (!a || !d || d->is_hex) return;
+    text = d->text;
+    len = d->len;
+    a->c1_done = false;
+    memset(&a->c1_dl, 0, sizeof a->c1_dl);
+    a->c1_md[0] = '\0';
+    /* 模式判定：LaTeX / HTML / Markdown（含 Mermaid 块时提升为 Mermaid 校验） */
+    if (np_doc_is_latex(d)) {
+        a->c1_mode = 3;
+    } else if ((d->path[0] && strstr(d->path, ".htm")) ||
+               (len > 12 && (strstr(text, "<html") || strstr(text, "<body")))) {
+        a->c1_mode = 2;
+    } else {
+        a->c1_mode = 0;                     /* Markdown 或未知文本 → 大纲扫描 */
+    }
+    if (a->c1_mode == 3) {
+        np_c1_status_t st = np_c1_tex_log(a->tex_job.log, &a->c1_dl);
+        a->c1_done = (st == NP_C1_OK);
+        if (a->c1_done) (void)np_c1_render_diags(&a->c1_dl, a->c1_md, sizeof a->c1_md);
+        else np_toast(a, "暂无 LaTeX 编译日志或无错误", "编译成功或未编译",
+                      CUI_TONE_INFO);
+        return;
+    }
+    if (a->c1_mode == 0) {
+        np_c1_status_t st = np_c1_md_outline(text, (size_t)len, &a->c1_outline);
+        if (st != NP_C1_OK) {
+            np_toast(a, "未找到 Markdown 标题", "大纲为空", CUI_TONE_WARNING);
+            return;
+        }
+        /* MD 文档里若有 mermaid 围栏则做校验 */
+        if (np_c1_mm_scan(text, (size_t)len, &a->c1_mm) == NP_C1_OK &&
+            np_c1_mm_validate(&a->c1_mm, &a->c1_dl) == NP_C1_OK && a->c1_dl.n > 0)
+            (void)np_c1_render_diags(&a->c1_dl, a->c1_md, sizeof a->c1_md);
+        a->c1_done = true;
+        np_toast(a, "大纲扫描完成", "候选·待确认", CUI_TONE_INFO);
+        return;
+    }
+    if (a->c1_mode == 2) {
+        np_c1_status_t st = np_c1_html_scan(text, (size_t)len, &a->c1_el);
+        if (st != NP_C1_OK) {
+            np_toast(a, "未找到结构元素", "HTML 元素为空", CUI_TONE_WARNING);
+            return;
+        }
+        a->c1_done = true;
+        np_toast(a, "元素扫描完成", "候选·待确认", CUI_TONE_INFO);
+    }
+}
+
+static void np_c1_copy_ctx_ui(notepad *a)
+{
+    int n = -1;
+    switch (a->c1_mode) {
+    case 0: n = np_c1_outline_context(&a->c1_outline, a->c1_ai_in,
+                                      a->c1_ctx, sizeof a->c1_ctx); break;
+    case 2: n = np_c1_html_context(&a->c1_el, a->c1_ai_in,
+                                   a->c1_ctx, sizeof a->c1_ctx); break;
+    default: break;
+    }
+    if (n >= 0 && a->ui) {
+        cui_set_clipboard_text(a->ui, a->c1_ctx);
+        np_toast(a, "已复制 AI 上下文", "粘贴到 AI 面板执行", CUI_TONE_INFO);
+    } else {
+        np_toast(a, "无可用上下文", "请先扫描", CUI_TONE_WARNING);
+    }
+}
+
+/* 把当前诊断+块/元素上下文直接送 AI Diff（复用 np_ai_fix_compile 的 ai_extra 链） */
+static void np_c1_send_diff_ui(notepad *a, const char *inst)
+{
+    int n = -1;
+    if (a->c1_mode == 1) {
+        n = np_c1_mm_context(&a->c1_mm, &a->c1_dl, a->c1_ctx, sizeof a->c1_ctx);
+        snprintf(a->ai_inst, sizeof a->ai_inst,
+                 "%s请修复以下 Mermaid 图源码，保持预览子集兼容。", inst ? inst : "");
+    } else {
+        n = np_c1_html_context(&a->c1_el, a->c1_ai_in, a->c1_ctx, sizeof a->c1_ctx);
+        snprintf(a->ai_inst, sizeof a->ai_inst,
+                 "%s请按元素清单与用户意图修改 HTML 源码。", inst ? inst : "");
+    }
+    if (n < 0) {
+        np_toast(a, "无可用上下文", "请先扫描", CUI_TONE_WARNING);
+        return;
+    }
+    snprintf(a->ai_extra, sizeof a->ai_extra, "--- 文档智能上下文 ---\n%s", a->c1_ctx);
+    a->ai_task = 4;      /* custom instruction，Diff 展示 */
+    a->ai_ctx = 1;       /* 整个文档 */
+    a->ai_target_uid = np_cur(a) ? np_cur(a)->uid : 0;
+    a->ai_target_rev = np_cur(a) ? np_cur(a)->content_rev : 0;
+    a->ai_target_len = np_cur(a) ? np_cur(a)->len : 0;
+    a->show_ai = true;
+    np_ai_start(a);
+}
+
+/* 应用第 idx 条大纲改写候选（经 np_splice 单步撤销落盘） */
+static void np_c1_apply_rw_ui(notepad *a, np_doc *d, int idx)
+{
+    char pre[256];
+    const np_c1_rw_t *rw;
+    const np_c1_outline_item_t *it;
+    int pl;
+    if (idx < 0 || idx >= a->c1_rw.n) return;
+    rw = &a->c1_rw.items[idx];
+    if (rw->index < 0 || rw->index >= a->c1_outline.n) return;
+    if (!d || d->is_hex) return;
+    it = &a->c1_outline.items[rw->index];
+    pl = snprintf(pre, sizeof pre, "%.*s%s\n",
+                  rw->new_level, "######", rw->new_title);
+    if (pl <= 0) return;
+    /* 行长可能已变：按 offset+len 原样替换该标题行（含换行） */
+    np_c4_capture(a, d, "C1", "MD 大纲改写（检查点）");
+    np_splice(a, d, it->offset, it->offset + it->len, pre, pl);
+    np_toast(a, "已应用改写候选", "撤销栈可回退", CUI_TONE_SUCCESS);
+    /* 重新扫描使大纲与候选一致 */
+    np_c1_scan_ui(a, d);
+}
+
+static void np_c1_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    int i;
+    if (!a || !d || d->is_hex) {
+        cui_text(ui, "文档智能面板需要文本文档。", .size = 11,
+                 .color = CUI_COLOR_TEXT_MUTED);
+        return;
+    }
+    cui_scroll(ui, "np-c1-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_c1 = false;
+            return;
+        }
+        cui_text(ui, "文档专属智能（C1 · 大纲/校验/定位 · 候选·只读）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        {
+            static const char *modes[4] = { "MD 大纲", "Mermaid", "HTML", "LaTeX" };
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                int m;
+                for (m = 0; m < 4; ++m)
+                    if (cui_button(ui, modes[m], .size = CUI_SIZE_SM,
+                                   .selected = a->c1_mode == m)) {
+                        a->c1_mode = m;
+                        a->c1_done = false;
+                    }
+            }
+        }
+        if (cui_button(ui, a->c1_mode == 3 ? "解析编译日志" : "扫描当前文档",
+                       .size = CUI_SIZE_SM))
+            np_c1_scan_ui(a, d);
+        cui_separator(ui);
+
+        if (a->c1_mode == 0) {
+            if (a->c1_done && a->c1_outline.n > 0) {
+                cui_text(ui, "大纲（点击跳转）", .size = 11, .font = CUI_FONT_MEDIUM);
+                for (i = 0; i < a->c1_outline.n; ++i) {
+                    char row[NP_C1_MAX_TITLE + 40];
+                    snprintf(row, sizeof row, "H%d · 行 %d · %s",
+                             a->c1_outline.items[i].level,
+                             a->c1_outline.items[i].line,
+                             a->c1_outline.items[i].title);
+                    if (cui_button(ui, row, .size = CUI_SIZE_SM))
+                        np_select_span(a, d, a->c1_outline.items[i].offset,
+                                       a->c1_outline.items[i].len);
+                }
+                if (a->c1_md[0]) {
+                    cui_separator(ui);
+                    cui_text(ui, "Mermaid 校验", .size = 11, .font = CUI_FONT_MEDIUM);
+                    cui_text(ui, a->c1_md, .size = 10, .nowrap = false);
+                }
+                cui_separator(ui);
+                cui_input(ui, "改写意图", a->c1_ai_in, sizeof a->c1_ai_in);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "复制 AI 改写上下文", .size = CUI_SIZE_SM))
+                        np_c1_copy_ctx_ui(a);
+                    if (cui_button(ui, "回填 AI 建议", .size = CUI_SIZE_SM) && a->ui) {
+                        const char *clip = cui_get_clipboard_text(a->ui);
+                        if (clip && np_c1_outline_apply_ai(&a->c1_outline, clip,
+                                                           &a->c1_rw) == NP_C1_OK)
+                            np_toast(a, "已回填改写候选", "逐条确认后应用",
+                                     CUI_TONE_INFO);
+                        else
+                            np_toast(a, "回填无有效候选", "检查格式 index|level|标题",
+                                     CUI_TONE_WARNING);
+                    }
+                }
+                if (a->c1_rw.n > 0) {
+                    cui_text(ui, "改写候选（应用后可撤销）", .size = 11,
+                             .font = CUI_FONT_MEDIUM);
+                    for (i = 0; i < a->c1_rw.n; ++i) {
+                        char row[NP_C1_MAX_TITLE + 96];
+                        snprintf(row, sizeof row, "H%d 「%s」←「%s」 (%.0f%%)",
+                                 a->c1_rw.items[i].new_level,
+                                 a->c1_rw.items[i].new_title,
+                                 a->c1_outline.items[a->c1_rw.items[i].index].title,
+                                 a->c1_rw.items[i].conf * 100.0);
+                        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                            cui_text(ui, row, .size = 10, .nowrap = false);
+                            if (cui_button(ui, "应用", .size = CUI_SIZE_SM))
+                                np_c1_apply_rw_ui(a, d, i);
+                        }
+                    }
+                }
+            } else {
+                cui_text(ui, "先扫描当前文档。", .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        } else if (a->c1_mode == 1) {
+            if (cui_button(ui, "扫描并校验 Mermaid 块", .size = CUI_SIZE_SM)) {
+                if (np_c1_mm_scan(d->text, (size_t)d->len, &a->c1_mm) != NP_C1_OK)
+                    np_toast(a, "文档中无 ```mermaid 块", "空", CUI_TONE_WARNING);
+                else if (np_c1_mm_validate(&a->c1_mm, &a->c1_dl) == NP_C1_OK) {
+                    (void)np_c1_render_diags(&a->c1_dl, a->c1_md, sizeof a->c1_md);
+                    np_toast(a, "校验完成", "静态结论·候选", CUI_TONE_INFO);
+                }
+            }
+            if (a->c1_md[0]) {
+                cui_text(ui, a->c1_md, .size = 10, .nowrap = false);
+                for (i = 0; i < a->c1_mm.n; ++i) {
+                    char row[64];
+                    snprintf(row, sizeof row, "跳到块 B%d（第 %d 行）", i,
+                             a->c1_mm.blocks[i].start_line);
+                    if (cui_button(ui, row, .size = CUI_SIZE_SM))
+                        np_select_span(a, d, a->c1_mm.blocks[i].offset, 1);
+                }
+                if (cui_button(ui, "送 AI 修复（Diff 审查）", .size = CUI_SIZE_SM))
+                    np_c1_send_diff_ui(a, "");
+            }
+        } else if (a->c1_mode == 2) {
+            if (a->c1_done && a->c1_el.n > 0) {
+                cui_text(ui, "结构元素（点击跳转源码）", .size = 11,
+                         .font = CUI_FONT_MEDIUM);
+                for (i = 0; i < a->c1_el.n; ++i) {
+                    char row[NP_C1_MAX_TITLE * 2 + 40];
+                    snprintf(row, sizeof row, "%s · 行 %d · %s%s%s",
+                             np_c1_el_kind_name(a->c1_el.items[i].kind),
+                             a->c1_el.items[i].line, a->c1_el.items[i].label,
+                             a->c1_el.items[i].attr[0] ? " [" : "",
+                             a->c1_el.items[i].attr);
+                    if (cui_button(ui, row, .size = CUI_SIZE_SM))
+                        np_select_span(a, d, a->c1_el.items[i].offset,
+                                       a->c1_el.items[i].len);
+                }
+                cui_separator(ui);
+                cui_input(ui, "改样式意图", a->c1_ai_in, sizeof a->c1_ai_in);
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    if (cui_button(ui, "复制上下文", .size = CUI_SIZE_SM))
+                        np_c1_copy_ctx_ui(a);
+                    if (cui_button(ui, "送 AI 改样式（Diff 审查）", .size = CUI_SIZE_SM))
+                        np_c1_send_diff_ui(a, "");
+                }
+            } else {
+                cui_text(ui, "先扫描当前文档。", .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        } else {
+            if (a->c1_md[0]) {
+                cui_text(ui, a->c1_md, .size = 10, .nowrap = false);
+                for (i = 0; i < a->c1_dl.n; ++i) {
+                    char row[96];
+                    if (a->c1_dl.items[i].line <= 0) continue;
+                    snprintf(row, sizeof row, "跳到第 %d 行（%s）",
+                             a->c1_dl.items[i].line, a->c1_dl.items[i].code);
+                    if (cui_button(ui, row, .size = CUI_SIZE_SM))
+                        np_goto_tex_source(a, d->path[0] ? d->path : d->tex_root,
+                                           a->c1_dl.items[i].line);
+                }
+                if (cui_button(ui, "让 AI 修复（复用编译修复链）", .size = CUI_SIZE_SM))
+                    np_ai_fix_compile(a);
+            } else {
+                cui_text(ui, "暂无编译日志或无错误。", .size = 11,
+                         .color = CUI_COLOR_TEXT_MUTED);
+            }
+        }
+    }
+}
+
 static void np_preview_image_paint(cui_ctx *ui, cui_rect r, void *user) {
     cui_texture tex = *(cui_texture *)user;
     if (!tex) return;
@@ -12212,7 +14567,25 @@ static int np_ai_disp(int task) {
 static const char *np_ai_default_inst(notepad *a, int task, const np_doc *d) {
     if (task >= 7) {                    /* user-saved custom action */
         int i = task - 7;
-        return (a && i >= 0 && i < a->ai_action_count) ? a->ai_actions[i].inst : NULL;
+        if (!a || i < 0 || i >= a->ai_action_count) return NULL;
+        {
+            /* C3 适用性软门禁：动作声明了文件类型/魔数且当前文档不匹配
+             * → 不自动填指令（返回 NULL；用户仍可手动输入指令运行）。 */
+            np_c3_action_t act;
+            np_c3_from_ai_action(&a->ai_actions[i], &act);
+            if (act.filetypes[0] || act.magic[0]) {
+                size_t head_len = 0;
+                const unsigned char *head = NULL;
+                if (d && d->text && d->len > 0) {
+                    head = (const unsigned char *)d->text;
+                    head_len = d->len < 256 ? (size_t)d->len : 256;
+                }
+                if (!np_c3_matches_file(&act, d ? d->path : NULL,
+                                        head, head_len))
+                    return NULL;
+            }
+        }
+        return a->ai_actions[i].inst;
     }
     bool latex = np_doc_is_latex(d);
     bool md = !latex && np_doc_is_markdown(d);
@@ -13049,6 +15422,10 @@ static void np_review_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
         size_t n = 0;
         const unsigned char *nd = np_review_ui_data(rui, &n);
         if (nd) {
+            /* C4: 写回前记录检查点 */
+            np_c4_capture(a, d, "DIFF",
+                          act == NP_RVUI_APPLY ? "补丁应用（检查点）"
+                                               : "补丁撤销（检查点）");
             np_logf(a, "%s  %s  ·  %zu 字节",
                     act == NP_RVUI_APPLY ? "补丁已应用" : "补丁已撤销",
                     np_base(d->path), n);
@@ -13237,6 +15614,18 @@ static void np_frame(cui_ctx *ui, void *user) {
     np_update_title(a);
     np_doc *d = np_cur(a);
     np_stats(d);
+
+    /* Back wins over the busy guard: a dialog must be dismissible and the
+     * immersive editor must be exitable even while it holds the keyboard. */
+    bool back = cui_key_pressed(ui, CUI_KEY_BACK);
+    if (back) np_back_action(a);
+#ifdef __ANDROID__
+    if (SDL_AtomicSet(&g_android_back, 0)) {
+        np_back_action(a);
+        back = true;
+    }
+#endif
+    if (back) cui_request_redraw(ui);
 
     bool busy = np_any_dialog(a);
     static const int digit_keys[9] = {
@@ -13706,6 +16095,21 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "OOXML 结构树", .icon = CUI_ICON_FILE,
                                   .checked = a->show_ooxml))
                     a->show_ooxml = !a->show_ooxml;
+                if (cui_menu_item(ui, "诊断 → 修复闭环（B4）", .icon = CUI_ICON_SPARKLES,
+                                  .checked = a->show_b4))
+                    a->show_b4 = !a->show_b4;
+                if (cui_menu_item(ui, "本地 Agent 会话（C2）", .icon = CUI_ICON_SERVER,
+                                  .checked = a->show_agent))
+                    a->show_agent = !a->show_agent;
+                if (cui_menu_item(ui, "审计 · 许可 · 回滚（T8）", .icon = CUI_ICON_HISTORY,
+                                  .checked = a->show_t8))
+                    a->show_t8 = !a->show_t8;
+                if (cui_menu_item(ui, "文档专属智能（C1）", .icon = CUI_ICON_FILE,
+                                  .checked = a->show_c1))
+                    a->show_c1 = !a->show_c1;
+                if (cui_menu_item(ui, "AI 时间线（C4）", .icon = CUI_ICON_HISTORY,
+                                  .checked = a->show_c4))
+                    a->show_c4 = !a->show_c4;
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -14160,6 +16564,85 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_review_panel_dock(ui, a, d);
             }
+        } else if (a->show_b4) {
+            /* B4 诊断面板 dock（多来源诊断聚合 + 修复候选，候选·只读） */
+            cui_split(ui, "np_b4_split", &a->b4_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else {
+                    d = np_workspace(ui, a, busy);
+                }
+                cui_split_next(ui);
+                np_b4_panel_dock(ui, a, d);
+            }
+        } else if (a->show_agent) {
+            /* C2 本地 Agent 会话面板 dock（多轮 + 写门禁，候选·只读） */
+            cui_split(ui, "np_agent_split", &a->agent_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else {
+                    d = np_workspace(ui, a, busy);
+                }
+                cui_split_next(ui);
+                np_agent_panel_dock(ui, a, d);
+            }
+        } else if (a->show_t8) {
+            /* T8 审计许可回滚面板 dock（版本链 + 许可分级，候选·只读） */
+            cui_split(ui, "np_t8_split", &a->t8_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else {
+                    d = np_workspace(ui, a, busy);
+                }
+                cui_split_next(ui);
+                np_t8_panel_dock(ui, a, d);
+            }
+        } else if (a->show_c1) {
+            cui_split(ui, "np_c1_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_c1_panel_dock(ui, a, d);
+            }
+        } else if (a->show_c4) {
+            cui_split(ui, "np_c4_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_c4_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -14404,6 +16887,7 @@ int main(int argc, char **argv) {
     g.hexfind_at = (size_t)-1;
     g.pending_action = ACT_NONE;
     g.pending_doc = -1;
+    g.quit_for_update = false;
     g.show_sidebar = true;
     g.show_output = true;
     g.follow_active = true;
@@ -14417,6 +16901,23 @@ int main(int argc, char **argv) {
     g.plan_ratio = 0.72f;
     g.workbench_ratio = 0.72f;
     g.ooxml_ratio = 0.72f;
+    g.b4_ratio = 0.72f;
+    g.agent_ratio = 0.72f;
+    g.t8_ratio = 0.72f;
+    g.c1_ratio = 0.72f;
+    /* T9: 门禁默认严格（PASSED 才允许切换）；样例目录缺失 → BLOCKED，
+     * 用户可在更新对话框人工放行（必入审计日志）。 */
+    np_t9_gate_init(&g.t9_gate, NP_APP_VERSION);
+    np_t9_journal_init(&g.t9_journal);
+    g.t9_strict = true;
+    g.t9_override = false;
+    g.t9_ran = false;
+    g.t9_see_journal = false;
+    /* C4: AI 时间线初始化（检查点目录在首次记录时按需生成） */
+    np_c4_init(&g.c4_tl);
+    g.c4_sel = -1;
+    g.c4_query[0] = '\0';
+    g.show_c4 = false;
     g.inline_delay = 1;
     g.out_ratio = 0.76f;
     g.side_tab = 0;

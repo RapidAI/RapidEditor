@@ -121,7 +121,19 @@ $tests = @(
     @{ name = "test_m3_composer";  src = "scripts\test_m3_composer.c";  link = @("src\np_composer.c","src\np_review.c","src\np_patch.c","src\np_bytepatch.c","src\np_filesafety.c","src\np_integrity.c","src\np_job.c","src\np_capability.c","src\np_texttools.c","src\np_context.c","src\np_citation.c"); runIn = "repo" },
     @{ name = "test_bt_builtins"; src = "scripts\test_bt_builtins.c"; link = @("src\np_bt.c", "src\np_bt_templates.c"); runIn = "repo" },
     @{ name = "test_h6_btgen"; src = "scripts\test_h6_btgen.c"; link = @("src\np_btgen.c", "src\np_bt.c"); runIn = "repo" },
-    @{ name = "test_h5_texthex"; src = "scripts\test_h5_texthex.c"; link = @("src\np_texthex.c"); runIn = "repo" }
+    @{ name = "test_h5_texthex"; src = "scripts\test_h5_texthex.c"; link = @("src\np_texthex.c"); runIn = "repo" },
+    @{ name = "test_dc6_module"; src = "scripts\test_dc6_module.c"; link = @("src\np_dc6.c"); runIn = "repo" },
+    @{ name = "test_dc7_symbols"; src = "scripts\test_dc7_symbols.c"; link = @("src\np_dc7.c"); runIn = "repo" },
+    @{ name = "test_r7_ext"; src = "scripts\test_r7_ext.c"; link = @("src\np_r7ext.c", "src\np_decomp.c"); runIn = "repo" },
+    @{ name = "test_aitool"; src = "scripts\test_aitool.c"; link = @("src\np_aitool.c", "src\np_toolchain.c"); runIn = "repo" },
+    @{ name = "test_b4diag"; src = "scripts\test_b4diag.c"; link = @("src\np_b4diag.c"); runIn = "repo" },
+    @{ name = "test_agent"; src = "scripts\test_agent.c"; link = @("src\np_agent.c"); runIn = "repo" },
+    @{ name = "test_t8audit"; src = "scripts\test_t8audit.c"; link = @("src\np_t8audit.c"); runIn = "repo" },
+    @{ name = "test_b6inline"; src = "scripts\test_b6inline.c"; link = @("src\np_b6.c"); runIn = "repo" },
+    @{ name = "test_c1doc"; src = "scripts\test_c1doc.c"; link = @("src\np_c1doc.c"); runIn = "repo" },
+    @{ name = "test_c3act"; src = "scripts\test_c3act.c"; link = @("src\np_c3act.c"); runIn = "repo" },
+    @{ name = "test_t9gate"; src = "scripts\test_t9gate.c"; link = @("src\np_t9gate.c","src\np_disasm.c","src\np_probe.c","src\np_ooxml.c","src\np_sqlite.c","src\np_deq.c","src\np_integrity.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" },
+    @{ name = "test_c4timeline"; src = "scripts\test_c4timeline.c"; link = @("src\np_c4timeline.c","src\np_integrity.c"); runIn = "repo" }
 )
 
 $fail = 0

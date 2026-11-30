@@ -65,6 +65,23 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_updater.c src/np_latex_templates.c src/np_zip.c
                src/np_net.c src/np_tinytex.c src/np_templates_online.c
                src/np_synctex.c src/np_bt.c src/np_bt_templates.c src/np_btgen.c src/np_texthex.c
+               src/np_dc6.c src/np_dc7.c src/np_r7ext.c src/np_aitool.c
+               # B4 诊断→修复闭环（多来源诊断聚合 + 修复候选，模型无 CUI，只读）
+               src/np_b4diag.c
+               # C2 本地 Agent 会话化（多轮消息 + 写门禁 + 变更回读，模型无 CUI，只读）
+               src/np_agent.c
+               # T8 审计、许可与回滚（版本链 + 许可分级 + 停用/回滚候选，模型无 CUI，只读）
+               src/np_t8audit.c
+               # B6 补全升级（多行 + tabstop + 链式接受提示 + 来源指示，模型无 CUI，只读）
+               src/np_b6.c
+               # C1 文档专属智能（MD 大纲改写 · Mermaid 校验 · HTML 元素定位 · LaTeX l.NN 日志，模型无 CUI，只读）
+               src/np_c1doc.c
+               # C3 智能动作包（JSON 规则包导入/导出 + track/文件类型/魔数元数据，模型无 CUI，只读）
+               src/np_c3act.c
+               # T9 自动更新与黄金样本回归联动（更新切换前进程内门禁 + 审计日志，无网络无 spawn）
+               src/np_t9gate.c
+               # C4 持久化 AI 时间线（revision+SHA-256 指纹并列记录、磁盘检查点、可搜索可回滚）
+               src/np_c4timeline.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
