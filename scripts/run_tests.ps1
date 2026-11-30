@@ -139,6 +139,7 @@ $tests = @(
     @{ name = "test_multimodal"; src = "scripts\test_multimodal.c"; link = @("src\np_multimodal.c","src\np_integrity.c"); runIn = "repo" },
     @{ name = "test_layout"; src = "scripts\test_layout.c"; link = @("src\np_layout.c"); runIn = "repo" },
     @{ name = "test_skillsearch"; src = "scripts\test_skillsearch.c"; link = @("src\np_skillsearch.c","src\np_searchprofile.c","src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c"); runIn = "repo" }
+    @{ name = "test_f5path"; src = "scripts\test_f5path.c"; link = @("src\np_f5path.c","src\np_citation.c","src\np_integrity.c"); runIn = "repo" }
 )
 
 $fail = 0

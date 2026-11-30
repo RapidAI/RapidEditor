@@ -83,6 +83,7 @@
 #include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
+#include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -779,6 +780,15 @@ typedef struct notepad {
     char ly_text[NP_LAY_CFG_SAVE_CAP];  /* 配置编辑框（5 段） */
     char ly_advice[NP_LAY_PLAN_CAP];    /* 决策摘要 */
     int  ly_view_w;                     /* 上次观测到的视口宽 */
+    /* F5: 格式证据回跳（S1/P1，三种路径语法 → B5 Citation + 本地读回） */
+    bool show_f5;
+    bool f5_ok;
+    char f5_file[NP_PATH_CAP];
+    char f5_path[NP_F5_PATH_CAP];
+    char f5_excerpt[NP_F5_EXCERPT_CAP];
+    np_f5_range_t f5_range;
+    np_citation_t f5_cite;
+    uint32_t f5_hash;
     float c1_ratio;                     /* 文档智能面板 workspace 份额 */
     int  c1_mode;                       /* 0=MD 大纲 1=Mermaid 2=HTML 3=LaTeX */
     np_c1_outline_t c1_outline;         /* MD 大纲 */
@@ -1237,6 +1247,7 @@ static void np_rag_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_layout_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
+static void np_f5_panel_dock(cui_ctx *ui, notepad *a, np_doc *d);
 static void np_c4_capture(notepad *a, np_doc *d, const char *source,
                           const char *action);
 static void np_c1_scan_ui(notepad *a, np_doc *d);
@@ -14599,6 +14610,139 @@ static void np_layout_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
     }
 }
 
+/* ============================== F5: 格式证据回跳 =========================== */
+/* 本地源文件读取（UI 侧负责 I/O；核心模块只接受内存缓冲）。4MB 上限，
+ * 静态缓冲避免把大数组放进 notepad 或栈。 */
+static bool np_f5_read_local(const char *path, unsigned char *buf,
+                             size_t cap, size_t *out_len)
+{
+    FILE *f = NULL;
+    long n;
+    size_t got;
+#ifdef _WIN32
+    if (fopen_s(&f, path, "rb") != 0) return false;
+#else
+    f = fopen(path, "rb");
+    if (!f) return false;
+#endif
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    n = ftell(f);
+    if (n <= 0 || (size_t)n >= cap) { fclose(f); return false; }
+    rewind(f);
+    got = fread(buf, 1, (size_t)n, f);
+    fclose(f);
+    if (got != (size_t)n) return false;
+    *out_len = got;
+    return true;
+}
+
+static void np_f5_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
+{
+    static unsigned char f5buf[4u << 20];   /* 4MB：静态，避栈与 notepad 膨胀 */
+    char line[420];
+    (void)d;
+    if (!a || !ui) return;
+    cui_scroll(ui, "np-f5-scroll") {
+        if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            a->show_f5 = false;
+            return;
+        }
+        cui_text(ui, "格式证据回跳（F5 · 补全 B5 引用协议）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "三种格式路径语法解析为本地字节区间，统一包装成 B5 "
+                     "NP_CITE_STRUCT；摘录永远从本地原文读回并算 CRC32，"
+                     "语法非法、越界或哈希失配即丢弃。",
+                 .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            cui_input(ui, "f5-file", a->f5_file, sizeof a->f5_file,
+                      .label = "源文件", .width = CUI_FILL);
+            if (cui_button(ui, "选择…", .size = CUI_SIZE_SM)) {
+                char p[NP_PATH_CAP];
+                if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                        .kind = CUI_FILE_OPEN, .title = "选择格式源文件",
+                        .filter_name = "格式/文本",
+                        .filter = "*.xml;*.docx;*.xlsx;*.csv;*.txt;*" },
+                        p, sizeof p))
+                    snprintf(a->f5_file, sizeof a->f5_file, "%s", p);
+            }
+        }
+        cui_input(ui, "f5-path", a->f5_path, sizeof a->f5_path,
+                  .label = "格式路径", .width = CUI_FILL);
+        cui_text(ui, "示例：/word/document.xml#/w:document[0]/w:body[0]/w:tbl[0]"
+                     "  ·  Sheet1!B2  ·  1.1.1（或 db.table.1.col.1.row.1）",
+                 .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "XML 示例", .size = CUI_SIZE_SM))
+                snprintf(a->f5_path, sizeof a->f5_path, "%s",
+                         "/word/document.xml#/w:document[0]/w:body[0]/w:tbl[0]");
+            if (cui_button(ui, "单元格示例", .size = CUI_SIZE_SM))
+                snprintf(a->f5_path, sizeof a->f5_path, "%s", "Sheet1!B2");
+            if (cui_button(ui, "表格示例", .size = CUI_SIZE_SM))
+                snprintf(a->f5_path, sizeof a->f5_path, "%s", "1.1.1");
+        }
+        if (cui_button(ui, "解析并本地回读", .variant = CUI_BUTTON_PRIMARY,
+                       .size = CUI_SIZE_SM)) {
+            size_t len = 0;
+            np_citation_t c;
+            a->f5_ok = false;
+            a->f5_excerpt[0] = '\0';
+            if (!np_f5_read_local(a->f5_file, f5buf, sizeof f5buf, &len)) {
+                np_toast(a, "读取失败", "文件缺失、为空或超过 4MB",
+                         CUI_TONE_WARNING);
+            } else if (!np_f5_make_citation(a->f5_file, a->f5_path, &c)) {
+                np_toast(a, "语法非法", "路径越界或三种语法均不匹配",
+                         CUI_TONE_WARNING);
+            } else if (!np_f5_verify(&c, (const char *)f5buf, len,
+                                     &a->f5_range, a->f5_excerpt,
+                                     sizeof a->f5_excerpt, &a->f5_hash)) {
+                np_toast(a, "丢弃引用", "节点/单元格不存在、越界或摘录超限",
+                         CUI_TONE_WARNING);
+            } else {
+                a->f5_cite = c;
+                a->f5_ok = true;
+                np_toast(a, "证据已回读", "本地原文摘录与 CRC32 已绑定",
+                         CUI_TONE_SUCCESS);
+            }
+        }
+        if (a->f5_ok) {
+            np_f5_path_t fp;
+            const char *kind = "?";
+            if (np_f5_parse(a->f5_cite.path, &fp))
+                kind = np_f5_kind_name(fp.kind);
+            snprintf(line, sizeof line, "语法类型：%s  |  行:列 %u:%u  |  "
+                     "字节区间 [%zu,%zu)  |  CRC32 %08X",
+                     kind, a->f5_range.line, a->f5_range.col,
+                     a->f5_range.start, a->f5_range.end, a->f5_hash);
+            cui_text(ui, line, .size = 11, .nowrap = false);
+            cui_textarea(ui, "f5-excerpt", a->f5_excerpt,
+                         sizeof a->f5_excerpt,
+                         .label = "本地回读摘录", .height = 110);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "复制 B5 引用", .size = CUI_SIZE_SM)) {
+                    char cite[NP_F5_PATH_CAP + NP_PATH_CAP + 8];
+                    np_citation_format(&a->f5_cite, cite, sizeof cite);
+                    if (a->ui && cite[0]) cui_set_clipboard_text(a->ui, cite);
+                }
+                if (cui_button(ui, "回跳到编辑器", .size = CUI_SIZE_SM)) {
+                    if (np_open_path(a, a->f5_file, true)) {
+                        np_doc *target = np_cur(a);
+                        if (target)
+                            cui_code_editor_goto(a->ui, target->editor_id,
+                                                 a->f5_range.line,
+                                                 a->f5_range.col);
+                    }
+                }
+            }
+        }
+        cui_separator(ui);
+        cui_text(ui, "边界：XML 仅解析结构标签与同名兄弟序号，不解码 ZIP 容器；"
+                     "sheet/table 把源文件当作分隔符文本定位。真实 XLSX/OOXML "
+                     "需先由 F2 解包为部件文件再回跳。",
+                 .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
+    }
+}
+
 /* ============================== C1: 文档专属智能 =========================== */
 /* 按当前文档类型确定面板模式（打开时调用一次）。 */
 static void np_c1_scan_ui(notepad *a, np_doc *d)
@@ -16813,6 +16957,9 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "布局自适应（D4）", .icon = CUI_ICON_GRID_3X3,
                                   .checked = a->show_layout))
                     a->show_layout = !a->show_layout;
+                if (cui_menu_item(ui, "格式证据回跳（F5）", .icon = CUI_ICON_SEARCH,
+                                  .checked = a->show_f5))
+                    a->show_f5 = !a->show_f5;          /* 不占用 F5 快捷键（日期） */
                 if (cui_menu_item(ui, "目录跟随当前文件", .icon = CUI_ICON_BOOKMARK,
                                   .checked = a->follow_active))
                     a->follow_active = !a->follow_active;
@@ -17402,6 +17549,20 @@ static void np_frame(cui_ctx *ui, void *user) {
                 cui_split_next(ui);
                 np_layout_panel_dock(ui, a, d);
             }
+        } else if (a->show_f5) {
+            cui_split(ui, "np_f5_split", &a->c1_ratio,
+                      .min_first = 400, .min_second = 260) {
+                if (a->show_sidebar) {
+                    cui_split(ui, "np_main_split", &a->side_ratio,
+                              .min_first = 175, .min_second = 400) {
+                        np_sidebar(ui, a);
+                        cui_split_next(ui);
+                        d = np_workspace(ui, a, busy);
+                    }
+                } else { d = np_workspace(ui, a, busy); }
+                cui_split_next(ui);
+                np_f5_panel_dock(ui, a, d);
+            }
         } else if (a->show_sidebar) {
             cui_split(ui, "np_main_split", &a->side_ratio,
                       .min_first = 175, .min_second = 400) {
@@ -17708,6 +17869,15 @@ int main(int argc, char **argv) {
     g.ly_advice[0] = '\0';
     g.ly_view_w = 0;
     (void)np_layout_cfg_save(&g.ly_cfg, g.ly_text, sizeof g.ly_text);
+    /* F5: 格式证据回跳默认不显示；不持久化路径（每次显式输入） */
+    g.show_f5 = false;
+    g.f5_ok = false;
+    g.f5_file[0] = '\0';
+    g.f5_path[0] = '\0';
+    g.f5_excerpt[0] = '\0';
+    memset(&g.f5_range, 0, sizeof g.f5_range);
+    memset(&g.f5_cite, 0, sizeof g.f5_cite);
+    g.f5_hash = 0;
     /* X3: 搜索源表与技能库；内置源空白名单默认不联网 */
     g.dlg_x3search = false;
     g.x3_task[0] = '\0';
