@@ -26,6 +26,10 @@ save = set()
 for lit in re.findall(r'"((?:[^"\\]|\\.)*)"', src):
     if "=" not in lit:
         continue
+    # np_config_save literals always end with a newline. Without this guard,
+    # UI strings like "rev=%ld · 指纹 %s" are misread as config keys.
+    if "\\n" not in lit:
+        continue
     if not re.search(r"%(?:d|s|u|f)", lit):
         continue
     for part in lit.split("\\n"):

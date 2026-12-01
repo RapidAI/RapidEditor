@@ -81,6 +81,8 @@
 #include "np_rag.h"           /* D2: 项目级 RAG 探索（本地内容索引+行级/偏移级双引用） */
 #include "np_collab.h"         /* D3: 协作评审（评审线程锚定 revision+指纹，可共享评审包） */
 #include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
+#include "np_mmv.h"            /* D1: 视觉分析核心（注入式解码 → 像素摘要） */
+#include "np_mmv_backend.h"    /* D1: 默认 stb 解码后端（WebP 降级） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
 #include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
@@ -774,6 +776,11 @@ typedef struct notepad {
     char mm_note[256];                  /* 上下文卡备注 */
     char mm_card[NP_MM_CARD_CAP];       /* 上下文卡文本（4KB） */
     np_mm_list_t mm;                    /* 8 附件清单 */
+    np_mmv_result_t mmv;                /* ~5KB：视觉分析结果，全局避栈 */
+    bool mmv_valid;                     /* mmv 是否是当前选中项的成功结果 */
+    cui_texture mmv_tex;                /* 当前预览纹理（选中项变化时释放） */
+    int mmv_tex_w, mmv_tex_h;
+    cui_image_view mmv_view;            /* 缩放/平移状态（零值 = 自适应） */
     /* D4: 自适应布局（S3 探索池，断点 + 面板预算裁决，只作建议） */
     bool show_layout;
     np_layout_cfg_t ly_cfg;
@@ -14552,20 +14559,33 @@ static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
 }
 
 /* ============================== D1: 多模态上下文基础 ====================== */
+static void np_mmv_release_tex(notepad *a)
+{
+    if (!a) return;
+    if (a->mmv_tex) {
+        cui_image_destroy(a->ui, a->mmv_tex);
+        a->mmv_tex = 0;
+    }
+    a->mmv_tex_w = 0;
+    a->mmv_tex_h = 0;
+    memset(&a->mmv_view, 0, sizeof a->mmv_view);
+}
+
 static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
     char line[320];
     (void)d;
     if (!a) return;
     cui_scroll(ui, "np-mm-scroll") {
         if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
+            np_mmv_release_tex(a);
             a->show_mm = false;
             return;
         }
-        cui_text(ui, "多模态上下文（D1 · 探索池 · 图像元数据与来源打包）",
+        cui_text(ui, "多模态上下文（D1 · 探索池 · 元数据 + 视觉后端联调）",
                  .size = 13, .font = CUI_FONT_MEDIUM);
-        cui_text(ui, "先搭数据层：只读图像头部识别格式与宽高，并列记录"
-                     "来源路径、字节数与 SHA-256 指纹，生成候选上下文卡。"
-                     "图像语义理解/OCR 未实现，需支持视觉的后端在转正后消费。",
+        cui_text(ui, "只读图像头部识别格式与宽高，记录来源与 SHA-256 指纹；"
+                     "视觉分析把真实文件字节交给注入式解码后端，生成 8x8 亮度网格与"
+                     "候选上下文卡。像素摘要不是 OCR / 语义理解。",
                  .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
 
         /* 路径输入 + 文件对话框（单文件，多文件可用拖放逐个加入） */
@@ -14595,6 +14615,9 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
             if (cui_button(ui, "移除选中", .size = CUI_SIZE_SM)) {
                 if (a->mm_sel >= 0 && a->mm_sel < a->mm.n) {
                     np_mm_remove(&a->mm, a->mm_sel);
+                    np_mmv_release_tex(a);
+                    memset(&a->mmv, 0, sizeof a->mmv);
+                    a->mmv_valid = false;
                     a->mm_sel = -1;
                     a->mm_card[0] = '\0';
                 }
@@ -14634,8 +14657,14 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                          it->w, it->h, it->len);
                 cui_row(ui, .width = CUI_FILL, .gap = 6) {
                     if (cui_button(ui, line, .size = CUI_SIZE_SM,
-                                   .selected = a->mm_sel == i))
+                                   .selected = a->mm_sel == i)) {
+                        if (a->mm_sel != i) {
+                            np_mmv_release_tex(a);
+                            memset(&a->mmv, 0, sizeof a->mmv);
+                            a->mmv_valid = false;
+                        }
                         a->mm_sel = (a->mm_sel == i) ? -1 : i;
+                    }
                 }
                 if (a->mm_sel == i) {
                     snprintf(line, sizeof line, "来源：%s", it->path);
@@ -14647,8 +14676,69 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                 }
             }
         }
-        cui_text(ui, "边界：只读解析头部，不解码像素；清单单行持久化在 "
-                     "config.ini d1mm 键，重启后仍可查看来源与指纹。",
+        if (a->mm_sel >= 0 && a->mm_sel < a->mm.n) {
+            const np_mm_item_t *sel = &a->mm.it[a->mm_sel];
+            cui_separator(ui);
+            cui_text(ui, "视觉后端联调（注入式 stb 解码 · 指纹绑定）",
+                     .size = 11, .font = CUI_FONT_MEDIUM);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "视觉分析（解码 + 像素摘要）",
+                               .size = CUI_SIZE_SM)) {
+                    /* 直接写全局结构：核心在任何失败路径先清零，不留半截结果 */
+                    a->mmv_valid = np_mmv_analyze_file(&a->mm, a->mm_sel,
+                                     np_mmv_stb_decode, NULL, &a->mmv);
+                    if (a->mmv_valid) {
+                        np_toast(a, "视觉分析完成",
+                                 "8x8 亮度网格与候选卡已生成（像素统计，非语义理解）",
+                                 CUI_TONE_SUCCESS);
+                    } else {
+                        char why[192];
+                        snprintf(why, sizeof why, "%s%s",
+                                 np_mmv_status_name(a->mmv.status),
+                                 sel->fmt == NP_MM_FMT_WEBP
+                                     ? "（WebP 需外部解码后端）" : "");
+                        np_toast(a, "视觉分析拒绝", why, CUI_TONE_WARNING);
+                    }
+                }
+                if (cui_button(ui, "预览图像", .size = CUI_SIZE_SM)) {
+                    /* 预览前重新走指纹 + 头部门禁，防止分析后文件被替换 */
+                    bool ok = np_mmv_analyze_file(&a->mm, a->mm_sel,
+                                                  np_mmv_stb_decode, NULL,
+                                                  &a->mmv);
+                    a->mmv_valid = ok;
+                    if (ok) {
+                        np_mmv_release_tex(a);
+                        int iw = 0, ih = 0;
+                        a->mmv_tex = cui_image_load(ui, sel->path, &iw, &ih);
+                        if (a->mmv_tex) {
+                            a->mmv_tex_w = iw;
+                            a->mmv_tex_h = ih;
+                        } else {
+                            np_toast(a, "预览不可用", "该格式无内置解码器",
+                                     CUI_TONE_WARNING);
+                        }
+                    } else {
+                        np_toast(a, "预览拒绝",
+                                 np_mmv_status_name(a->mmv.status),
+                                 CUI_TONE_WARNING);
+                    }
+                }
+            }
+            if (a->mmv_valid) {
+                cui_textarea(ui, "mmv-card", a->mmv.card, sizeof a->mmv.card,
+                             .label = "视觉上下文卡（候选文本）", .height = 170);
+                if (a->ui && cui_button(ui, "复制视觉卡", .size = CUI_SIZE_SM))
+                    cui_set_clipboard_text(a->ui, a->mmv.card);
+            }
+            if (a->mmv_tex)
+                cui_image_viewer_ex(ui, "mmv-viewer", a->mmv_tex,
+                                    a->mmv_tex_w, a->mmv_tex_h, &a->mmv_view,
+                                    &(cui_image_viewer_opts){
+                                        .height = CUI_PX(280),
+                                        .checkerboard = true });
+        }
+        cui_text(ui, "边界：清单持久化在 config.ini d1mm 键；视觉分析只读"
+                     "文件字节并校验指纹，不写盘、不联网；WebP 需外部后端。",
                  .size = 10, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
     }
 }
@@ -18039,6 +18129,12 @@ int main(int argc, char **argv) {
     g.mm_note[0] = '\0';
     g.mm_card[0] = '\0';
     np_mm_init(&g.mm);
+    memset(&g.mmv, 0, sizeof g.mmv);
+    g.mmv_valid = false;
+    g.mmv_tex = 0;
+    g.mmv_tex_w = 0;
+    g.mmv_tex_h = 0;
+    memset(&g.mmv_view, 0, sizeof g.mmv_view);
     /* D4: 布局自适应默认不显示；阈值取默认，配置编辑框写回默认值 */
     g.show_layout = false;
     np_layout_cfg_init(&g.ly_cfg);
@@ -18177,6 +18273,7 @@ int main(int argc, char **argv) {
     np_config_save(&g);      /* settings, recents and the open-file session */
     np_webview_shutdown();
     np_preview_stop_http(&g);
+    np_mmv_release_tex(&g);
     np_tex_job_free(&g.tex_job);
     return rc;
 }

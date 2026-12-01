@@ -56,6 +56,8 @@ Extract-Fn "static size_t np_row_tab2sp(const char *row, char *out, int tab)" (J
 Extract-Fn "static size_t np_row_sp2tab(const char *row, char *out, int tab)" (Join-Path $out "np_row_sp2tab.impl")
 Extract-Fn "static bool np_word_edge(const char *text, size_t len, size_t i, size_t n, bool ww)" (Join-Path $out "np_word_edge.impl")
 
+$fail = 0
+
 # Static config-key consistency check (needs no compiler).
 Write-Host "== check_config ==" -ForegroundColor Cyan
 python (Join-Path $repo "scripts\check_config.py")
@@ -142,9 +144,9 @@ $tests = @(
     @{ name = "test_f5path"; src = "scripts\test_f5path.c"; link = @("src\np_f5path.c","src\np_citation.c","src\np_integrity.c"); runIn = "repo" }
     @{ name = "test_f5ooxml"; src = "scripts\test_f5ooxml.c"; link = @("src\np_f5ooxml.c","src\np_ooxml.c","src\np_f5path.c","src\np_citation.c","src\np_integrity.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" }
     @{ name = "test_docconv"; src = "scripts\test_docconv.c"; link = @("src\np_docconv.c"); runIn = "repo" }
+    @{ name = "test_mmv"; src = "scripts\test_mmv.c"; link = @("src\np_mmv.c","src\np_mmv_backend.c","src\np_multimodal.c","src\np_integrity.c"); runIn = "repo" }
 )
 
-$fail = 0
 foreach ($t in $tests) {
     Write-Host "== $($t.name) ==" -ForegroundColor Cyan
     # Pass extra include dirs through the INCLUDE env var: PS 5.1 mangles

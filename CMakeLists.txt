@@ -88,6 +88,10 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_collab.c
                # D1 多模态上下文基础（图像头部元数据和来源打包，UI-free 纯 C99）
                src/np_multimodal.c
+               # D1 视觉后端联调（注入式解码 → 8x8 亮度网格与候选视觉卡，UI-free 核心）
+               src/np_mmv.c
+               # D1 默认注入式后端（stb_image 静态实例：PNG/JPEG/BMP/GIF，WebP 降级）
+               src/np_mmv_backend.c
                # D4 自适应布局数据层（断点/面板预算/比例裁决，UI-free 纯 C99）
                src/np_layout.c
                # X3 Skill/MCP 搜索源路由补齐（注入式 transport，缺口→查询→多源→命中）
