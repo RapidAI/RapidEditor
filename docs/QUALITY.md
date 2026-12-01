@@ -50,6 +50,11 @@ PageHeap 或静态分析，三者互补。
 - `e2e_dcv_pandoc.c`：真实 spawn pandoc 三场景。pandoc 定位顺序：
   `PANDOC_EXE` 环境变量 → PATH 搜索 → 用户目录兜底；未安装时优雅 SKIP（exit 0）。
 - mock 服务器由 runner 启动/停止（按端口 8765 清理），产物全在临时目录。
+- **真实公网模式**：设 `X3_E2E_BASE` 指向真实 provider（可带查询后缀，
+  如 `https://x3-skillhub.app.workbuddy.host/?sharecode=...`）即对真实
+  HTTPS 端点跑同一组场景；allowlist host 从 base 提取，真实网络下套件
+  超时自动放宽到 20s。第 10 个场景 `install`（搜索→下载→解包→验装→
+  篡改拒绝）覆盖 np_skillmgr 安装闭环。
 
 ## 静态分析（手工运行）
 
