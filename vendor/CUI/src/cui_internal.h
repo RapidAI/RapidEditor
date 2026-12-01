@@ -356,6 +356,7 @@ typedef struct cui_scroll_state {
     float tx, ty;               /* target offset */
     float content_w, content_h; /* from last layout */
     float view_w, view_h;
+    float min_wheel_step;       /* 0 = plain dy*44; menus clamp one gesture to one row */
     float bar_t;                /* scrollbar visibility 0..1 */
     double last_activity;
     bool drag_y, drag_x;
