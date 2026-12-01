@@ -7257,8 +7257,10 @@ static void np_sem_apply(notepad *a) {
         /* Q&A mode: keep every non-reference line as the answer body. */
         if (a->sem_mode == 1 && !was_hit && s[0] && ao < sizeof a->sem_answer - 2) {
             size_t sl = strlen(s);
-            if (sl >= sizeof a->sem_answer - 1 - ao)
-                sl = sizeof a->sem_answer - 1 - ao;
+            /* 留足 '\n' + NUL 两个字节；clamp 到 cap-2-ao 保证 ao+sl ≤ cap-2，
+             * 追加换行与终止 NUL 都不出界（MSVC /analyze C6386 指出的 1 字节越界）。 */
+            if (sl >= sizeof a->sem_answer - 2 - ao)
+                sl = sizeof a->sem_answer - 2 - ao;
             memcpy(a->sem_answer + ao, s, sl);
             ao += sl;
             a->sem_answer[ao++] = '\n';
@@ -13121,8 +13123,9 @@ static void np_disasm_panel(cui_ctx *ui, notepad *a, np_doc *d) {
  * 的结果喂给影子撤销栈；同一时间窗内的连续键入合并为一个 undo 步。撤销/重做
  * 后把影子字节拷回 d->text 并 bump revision，让模板/统计/H3 解析全部失效重算。 */
 static void np_hexundo_ensure(np_doc *d) {
+    if (!d) return;
     if (!d->hex_undo)
-        d->hex_undo = np_hexundo_create(d ? d->text : NULL, d ? (size_t)d->len : 0);
+        d->hex_undo = np_hexundo_create(d->text, (size_t)d->len);
 }
 
 /* 撤销/重做一步，把结果同步回文档。返回是否真的改变了文档。 */

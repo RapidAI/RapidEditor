@@ -26,8 +26,9 @@ void np_tinytex_reset(void) {}
 #include <windows.h>
 #include <process.h>
 #include <io.h>
+#include <direct.h>
 #define NP_ACCESS _access
-#define NP_MKDIR(p) (mkdir((p)) == 0)
+#define NP_MKDIR(p) (_mkdir((p)) == 0)
 #else
 #include <unistd.h>
 #include <pthread.h>

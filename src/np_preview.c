@@ -737,9 +737,12 @@ static void pv_http_serve(pv_http_ctx *ctx) {
             fseek(f, 0, SEEK_END);
             long sz = ftell(f);
             fseek(f, 0, SEEK_SET);
-            char *buf = (char *)malloc(sz > 0 ? (size_t)sz : 1);
+            /* ftell 失败/空文件时 sz ≤ 0：必须钳到 0，否则 (size_t)sz 会变成
+             * SIZE_MAX，对 1 字节 malloc 缓冲做无上界 fread（C6386）。 */
+            size_t fsz = sz > 0 ? (size_t)sz : 0;
+            char *buf = (char *)malloc(fsz ? fsz : 1);
             if (buf) {
-                size_t nr = fread(buf, 1, (size_t)sz, f);
+                size_t nr = fread(buf, 1, fsz, f);
                 bool html = pv_ieq(pv_mime(full), "text/html; charset=utf-8") ||
                             pv_ieq(pv_mime(full), "text/html");
                 static const char inject[] =
