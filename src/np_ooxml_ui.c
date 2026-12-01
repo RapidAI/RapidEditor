@@ -143,6 +143,10 @@ np_oxui_action_t np_ox_ui_draw(np_ox_ui_t *u, cui_ctx *ui) {
             const char *msg = "当前文档不是可解析的 OOXML 包。";
             if (d->encrypted) msg = "加密文档不支持结构解析（EncryptedPackage）。";
             cui_text(ui, msg, .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            /* 双向引导：内置解析失败时指到 docconv 的自动探测入口 */
+            cui_text(ui, "如需转成可解析格式，可在「工具 → 文档转换桥接」中"
+                         "一键自动探测本机 pandoc / LibreOffice 后转换。",
+                     .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
         } else {
             cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
                 cui_text(ui, np_ox_kind_name(d->kind), .size = 11,

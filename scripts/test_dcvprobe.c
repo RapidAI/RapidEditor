@@ -285,6 +285,61 @@ static void t_apply(void)
                  "C:\\tools\\pandoc.exe") == 0);
 }
 
+static void t_probe_tool_aux(void)
+{
+    np_dcvp_hit_t h;
+    np_dcv_registry_t r;
+    mock_probe_t m;
+    memset(&m, 0, sizeof m);
+    m.ps_ok = true;
+    m.ps_reply = "/usr/bin/pdflatex";
+    make_registry(&r);
+
+    /* registry backends never match the latex key: only pandoc/soffice
+     * are searched in the loop (2 calls, none for pdflatex) */
+    {
+        np_dcvp_result_t res;
+        CHECK(np_dcvp_probe(&r, mock_fe, mock_ps, &m, &res));
+        CHECK(m.ps_calls == 2);
+        CHECK(strcmp(m.ps_first, "pandoc") == 0);
+        CHECK(strcmp(m.ps_name, "soffice") == 0);
+    }
+
+    CHECK(np_dcvp_probe_tool("pdflatex", mock_fe, mock_ps, &m, &h));
+    CHECK(h.found);
+    CHECK(h.origin == NP_DCVP_HIT_PATH);
+    CHECK(strcmp(h.exe, "/usr/bin/pdflatex") == 0);
+    CHECK(strcmp(m.ps_name, "pdflatex") == 0);  /* canonical tool name   */
+
+    /* all-miss still explicit */
+    m.ps_ok = false; m.ps_reply = NULL;
+    CHECK(np_dcvp_probe_tool("pdflatex", mock_fe, mock_ps, &m, &h));
+    CHECK(!h.found);
+    CHECK(strstr(h.note, "pdflatex") != NULL);
+    CHECK(strstr(h.note, "XML/ZIP") != NULL);
+
+    /* MiKTeX/TeX Live known dir reachable without PATH */
+    memset(&m, 0, sizeof m);
+    m.fe_hit = "C:\\texlive\\2025\\bin\\windows\\pdflatex.exe";
+    CHECK(np_dcvp_probe_tool("latex", mock_fe, mock_ps, &m, &h));
+    CHECK(h.found);
+    CHECK(h.origin == NP_DCVP_HIT_KNOWN_DIR);
+
+    /* invalid args */
+    CHECK(!np_dcvp_probe_tool(NULL, mock_fe, mock_ps, &m, &h));
+    CHECK(!np_dcvp_probe_tool("", mock_fe, mock_ps, &m, &h));
+    CHECK(!np_dcvp_probe_tool("pdflatex", mock_fe, mock_ps, &m, NULL));
+
+    /* auxiliary tool cannot be applied - no such backend in registry */
+    {
+        np_dcvp_result_t res;
+        memset(&res, 0, sizeof res);
+        res.n = 1;
+        res.items[0] = h;
+        CHECK(!np_dcvp_apply(&r, &res, "pdflatex"));
+    }
+}
+
 static void t_probe_invalid_args(void)
 {
     np_dcv_registry_t r;
@@ -306,6 +361,7 @@ int main(void)
     t_probe_rejects_dirty_path();
     t_probe_custom_backend();
     t_probe_configured_backend();
+    t_probe_tool_aux();
     t_apply();
     t_probe_invalid_args();
 

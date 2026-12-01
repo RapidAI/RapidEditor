@@ -77,6 +77,15 @@ bool np_dcvp_probe(const np_dcv_registry_t *r,
 bool np_dcvp_apply(np_dcv_registry_t *r, const np_dcvp_result_t *res,
                    const char *backend_name);
 
+/* Probe one auxiliary tool by name (e.g. "pdflatex" for pandoc's PDF
+ * backend) without a registry entry.  Same candidate table and character
+ * gates as the registry loop.  The result is display-only: apply() has no
+ * backend to configure and will refuse auxiliary names.  Returns false
+ * only for invalid args. */
+bool np_dcvp_probe_tool(const char *name,
+                        np_dcvp_exists_fn fe, np_dcvp_search_fn ps,
+                        void *user, np_dcvp_hit_t *out);
+
 /* Character gate shared with callers that want to pre-validate a path
  * before feeding it to np_dcv_set_exe.  Rejects empty strings, shell-ish
  * metacharacters (" ' ` $ | & ; < >), control characters and leading or

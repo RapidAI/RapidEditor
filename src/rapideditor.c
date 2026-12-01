@@ -1014,6 +1014,8 @@ typedef struct notepad {
     char dc_result_text[4096];
     bool dcv_probed;                      /* 已执行过后端探测 */
     np_dcvp_result_t dcv_probe;           /* ~4KB：探测结果（只发现不执行） */
+    bool dcv_pdf_probed;                  /* 已探测过 LaTeX（PDF 后端） */
+    np_dcvp_hit_t dcv_pdf_hit;            /* pdflatex 探测结果 */
     /* X11: 搜索正文防注入预览（不可信输入，清洗后展示） */
     char x11_preview[2048];
     bool x11_preview_done;
@@ -8253,6 +8255,35 @@ static void np_docconv_dialog(notepad *a, cui_ctx *ui) {
                 }
             }
         }
+
+        /* 辅助探测：LaTeX 只影响 pandoc 的 PDF 输出，不占后端注册表槽位。 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "探测 pdflatex（PDF 后端）", .size = CUI_SIZE_SM,
+                           .variant = CUI_BUTTON_GHOST)) {
+                a->dcv_pdf_probed = np_dcvp_probe_tool("pdflatex",
+                                                       np_dcv_ui_exists,
+                                                       np_dcv_ui_search,
+                                                       NULL, &a->dcv_pdf_hit);
+            }
+            if (a->dcv_pdf_probed && cui_button(ui, "清除", .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST))
+                a->dcv_pdf_probed = false;
+        }
+        if (a->dcv_pdf_probed) {
+            const np_dcvp_hit_t *h = &a->dcv_pdf_hit;
+            char line[NP_DCV_NOTE_CAP + NP_DCV_PATH_CAP + 96];
+            snprintf(line, sizeof line, "%spdflatex：%s",
+                     h->found ? "✔ " : "✘ ",
+                     h->found ? h->exe : h->note);
+            cui_text(ui, line, .size = 11,
+                     .color = h->found ? CUI_COLOR_FOREGROUND
+                                       : CUI_COLOR_TEXT_MUTED,
+                     .nowrap = false);
+            cui_text(ui, h->found
+                         ? "pandoc 的 md/html → PDF 输出可用。"
+                         : "未装 LaTeX 只影响 PDF 输出，其余格式转换不受影响。",
+                     .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+        }
         cui_text(ui, "转换任务", .size = 13, .font = CUI_FONT_MEDIUM);
         cui_input(ui, "dc-src", a->dc_src, sizeof a->dc_src,
                   .label = "源文件（本地路径）", .placeholder = "D:/docs/report.md",
@@ -15032,6 +15063,10 @@ static void np_f5_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
                      "NP_CITE_STRUCT；摘录永远从本地原文读回并算 CRC32，"
                      "语法非法、越界或哈希失配即丢弃。",
                  .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+        cui_text(ui, "提示：需要格式转换（DOCX→PDF/HTML 等）时，可在"
+                     "「工具 → 文档转换桥接」中自动探测本机 pandoc / "
+                     "LibreOffice，无需手动填写路径。",
+                 .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
 
         cui_row(ui, .width = CUI_FILL, .gap = 6) {
             cui_input(ui, "f5-file", a->f5_file, sizeof a->f5_file,
@@ -18281,6 +18316,8 @@ int main(int argc, char **argv) {
     g.dlg_docconv = false;
     g.dcv_probed = false;
     memset(&g.dcv_probe, 0, sizeof g.dcv_probe);
+    g.dcv_pdf_probed = false;
+    memset(&g.dcv_pdf_hit, 0, sizeof g.dcv_pdf_hit);
     np_dcv_registry_init(&g.dc_reg);
     g.dc_src[0] = '\0';
     g.dc_dst[0] = '\0';

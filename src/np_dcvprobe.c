@@ -56,6 +56,12 @@ static const cand_set_t g_cands[] = {
         "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe",
         "/usr/bin/soffice", "/opt/libreoffice/program/soffice",
         "/Applications/LibreOffice.app/Contents/MacOS/soffice", NULL } },
+    { "latex", "pdflatex",
+      { "C:\\Program Files\\MiKTeX\\miktex\\bin\\x64\\pdflatex.exe",
+        "C:\\Program Files (x86)\\MiKTeX\\miktex\\bin\\pdflatex.exe",
+        "C:\\texlive\\2025\\bin\\windows\\pdflatex.exe",
+        "C:\\texlive\\2024\\bin\\windows\\pdflatex.exe",
+        "/usr/bin/pdflatex", "/Library/TeX/texbin/pdflatex" } },
     { NULL, NULL, { NULL } }
 };
 
@@ -99,6 +105,45 @@ static void note_miss(char *note, size_t cap, const char *tool)
              "或使用内置 XML/ZIP 解析（F2/F5）", tool);
 }
 
+static void probe_one(const char *name, np_dcvp_exists_fn fe,
+                      np_dcvp_search_fn ps, void *user, np_dcvp_hit_t *h)
+{
+    const cand_set_t *cs = cand_for(name);
+    const char *tool = cs ? cs->tool : name;
+
+    memset(h, 0, sizeof *h);
+    snprintf(h->backend, sizeof h->backend, "%s", name);
+
+    /* 1) injected PATH search */
+    if (ps && tool && tool[0]) {
+        char found[NP_DCV_PATH_CAP];
+        if (ps(tool, found, sizeof found, user) &&
+            np_dcvp_path_clean(found)) {
+            h->found = true;
+            h->origin = NP_DCVP_HIT_PATH;
+            snprintf(h->exe, sizeof h->exe, "%s", found);
+            note_hit(h->note, sizeof h->note, h->origin);
+            return;
+        }
+    }
+
+    /* 2) built-in common install dirs (read-only existence checks) */
+    if (fe && cs) {
+        for (int k = 0; k < 6 && cs->dirs[k]; k++) {
+            if (fe(cs->dirs[k], user)) {
+                h->found = true;
+                h->origin = NP_DCVP_HIT_KNOWN_DIR;
+                snprintf(h->exe, sizeof h->exe, "%s", cs->dirs[k]);
+                note_hit(h->note, sizeof h->note, h->origin);
+                return;
+            }
+        }
+    }
+
+    /* 3) explicit degraded note - never silent */
+    note_miss(h->note, sizeof h->note, tool);
+}
+
 bool np_dcvp_probe(const np_dcv_registry_t *r,
                    np_dcvp_exists_fn fe, np_dcvp_search_fn ps, void *user,
                    np_dcvp_result_t *out)
@@ -110,13 +155,11 @@ bool np_dcvp_probe(const np_dcv_registry_t *r,
     for (int i = 0; i < r->n; i++) {
         const np_dcv_backend_t *b = &r->items[i];
         np_dcvp_hit_t *h = &out->items[out->n];
-        const cand_set_t *cs = cand_for(b->name);
-        const char *tool = cs ? cs->tool : b->name;
-
-        snprintf(h->backend, sizeof h->backend, "%s", b->name);
 
         /* Already manually configured: report that instead of guessing. */
         if (b->exe[0]) {
+            memset(h, 0, sizeof *h);
+            snprintf(h->backend, sizeof h->backend, "%s", b->name);
             h->found = true;
             h->origin = NP_DCVP_HIT_NONE;
             snprintf(h->exe, sizeof h->exe, "%s", b->exe);
@@ -125,41 +168,23 @@ bool np_dcvp_probe(const np_dcv_registry_t *r,
             out->n++;
             continue;
         }
-
-        /* 1) injected PATH search */
-        if (ps && tool && tool[0]) {
-            char found[NP_DCV_PATH_CAP];
-            if (ps(tool, found, sizeof found, user) &&
-                np_dcvp_path_clean(found)) {
-                h->found = true;
-                h->origin = NP_DCVP_HIT_PATH;
-                snprintf(h->exe, sizeof h->exe, "%s", found);
-                note_hit(h->note, sizeof h->note, h->origin);
-                out->n++;
-                continue;
-            }
-        }
-
-        /* 2) built-in common install dirs (read-only existence checks) */
-        if (fe && cs) {
-            bool hit = false;
-            for (int k = 0; k < 6 && cs->dirs[k]; k++) {
-                if (fe(cs->dirs[k], user)) {
-                    h->found = true;
-                    h->origin = NP_DCVP_HIT_KNOWN_DIR;
-                    snprintf(h->exe, sizeof h->exe, "%s", cs->dirs[k]);
-                    note_hit(h->note, sizeof h->note, h->origin);
-                    hit = true;
-                    break;
-                }
-            }
-            if (hit) { out->n++; continue; }
-        }
-
-        /* 3) explicit degraded note - never silent */
-        note_miss(h->note, sizeof h->note, tool);
+        probe_one(b->name, fe, ps, user, h);
         out->n++;
     }
+    return true;
+}
+
+/* Probe one auxiliary tool by name (e.g. "pdflatex") without needing a
+ * registry entry.  Same gates as the registry loop; output is a plain hit
+ * the caller may display but np_dcvp_apply still refuses (no backend to
+ * configure - auxiliary tools are consumed by other backends). */
+bool np_dcvp_probe_tool(const char *name,
+                        np_dcvp_exists_fn fe, np_dcvp_search_fn ps,
+                        void *user, np_dcvp_hit_t *out)
+{
+    if (!name || !name[0] || strlen(name) >= NP_DCV_NAME_CAP || !out)
+        return false;
+    probe_one(name, fe, ps, user, out);
     return true;
 }
 
