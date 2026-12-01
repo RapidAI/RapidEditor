@@ -42,6 +42,13 @@ cmake --build build
 # 产物: build/RapidEditor(.exe)
 ```
 
+修改代码后建议跑一次质量门禁（单元回归 + 进程级 E2E，详见 `docs/QUALITY.md`）：
+
+```powershell
+# Windows（需 MSVC）
+powershell -ExecutionPolicy Bypass -File scripts\quality_gate.ps1
+```
+
 ### Android 平板（实验性）
 
 同一份 C99 核心，经 SDL2 运行在 NativeActivity 上，面向平板外接键鼠的 Dex / PC 模式（触摸由 SDL 自动映射为鼠标，文本框自动拉起软键盘）。触摸/键鼠之外的平台差异：HTML 预览走 `SDL_OpenURL` 系统浏览器；CJK 字体回退取 `/system/fonts/NotoSansCJK*`；文档默认存放在应用私有目录 `files/docs/`（首次启动自动播种示例文件）。
@@ -124,6 +131,7 @@ packaging/macos/           pkg 打包、Info.plist、Quick Action、postinstall
 packaging/linux/           AppImage、AppRun、.desktop、安装/卸载脚本
 .github/workflows/         自动编译发布
 docs/NOTES.md              vendored CUI 补丁说明
+docs/QUALITY.md            测试与质量门禁（三层防线 + 一键门禁 + 排障陷阱）
 ```
 
 ## 许可

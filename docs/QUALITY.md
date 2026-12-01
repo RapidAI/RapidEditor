@@ -1,0 +1,77 @@
+# 测试与质量门禁
+
+本文说明仓库的三层质量防线、一键门禁入口，以及各层已知的方法论陷阱（均来自实际
+排障，写在注释里容易丢，集中记录在此）。
+
+## 总览
+
+| 层 | 入口 | 检测什么 | 典型战果 |
+|---|---|---|---|
+| 功能回归 | `scripts/run_tests.ps1` | 80 个独立构建的单元套件（每套件数十至上百断言） | X3 终态语义误标、pandoc 3.x 格式名 |
+| 动态堆检查 | 同上 `-HardHeap` / `-PageHeap` | 越界写、野 free、双重释放（运行时触发才报） | `np_net_request_win` buf 未初始化 |
+| 静态路径分析 | `cl /analyze`（手工，见下） | 「条件恰好走到边界才触发」的无感缺陷 | `sem_answer` 1 字节越界、预览服务器无上界 fread |
+| 进程级 E2E | `scripts/run_e2e.ps1` | 真实 WinHTTP / 真实 spawn pandoc 的端到端行为 | mock 401/429/5xx→状态映射、密钥 scrub |
+| 一键门禁 | `scripts/quality_gate.ps1` | 构建 + 回归 + E2E 串联，任一失败非零退出 | — |
+
+## 一键门禁
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\quality_gate.ps1 [-HardHeap]
+```
+
+三阶段：ninja 构建（自动发现 MSVC/SDK 环境）→ 80 套件回归 → 进程级 E2E。
+任一阶段失败即退出非零；`-HardHeap` 透传给两个 runner。
+
+## 单元回归 run_tests.ps1
+
+每个套件用 MSVC `cl /W4` 独立构建（测试自 stub 网络层），exe 与中间产物全部落在
+`%TEMP%\rapideditor-tests`，仓库不污染。少数套件（fixture 依赖仓库相对路径）以
+`runIn = "repo"` 在仓库根 CWD 运行——这些套件产生的临时文件须自行清理，`.gitignore`
+里的 `*.tmp` / `.s1test_root/` 是后备防线。
+
+- `-HardHeap`：调试 CRT（`/MDd`）+ 强制包含堆守卫头（`.CRT$XCU` 初始化器在 main 前
+  打开 `_CRTDBG_CHECK_ALWAYS_DF`），**每次分配/释放都校验整个堆**。无需管理员。
+- `-PageHeap`：gflags full PageHeap，逐套件启用/运行/禁用。**需要管理员**（写注册表），
+  无提权环境下脚本自动降级并告警。
+
+**陷阱（重要）**：堆守卫头里**不要加 `_CRTDBG_DELAY_FREE_MEM_DF`**。延迟释放使堆单调
+增长，而 `CHECK_ALWAYS_DF` 每次操作都遍历全堆——分配密集的套件呈 O(n²)：实测
+test_f5ooxml 跑 11 分钟、内存 1.2 GB 未见顶；去掉后全量仅约 90 秒。
+
+**注意**：`-HardHeap` 是「全堆校验」，抓的是**已被触发**的破坏；对只在特定分配布局下
+才爆的 bug（如栈上未初始化指针恰好指向合法堆块）仍可能漏过，所以它不能替代
+PageHeap 或静态分析，三者互补。
+
+## 进程级 E2E run_e2e.ps1
+
+- `e2e_x3.c`：九场景走真实 WinHTTP 栈，打到 `scripts/mock_x3.py`（127.0.0.1:8765）。
+  scrub-key 场景断言密钥来自环境变量 `X3_E2E_KEY=sk-live-abc123`——新 shell 未设置时
+  该场景退化为「缺凭据」，表象像语义回归，实为环境缺失（runner 会自动注入）。
+- `e2e_dcv_pandoc.c`：真实 spawn pandoc 三场景。pandoc 定位顺序：
+  `PANDOC_EXE` 环境变量 → PATH 搜索 → 用户目录兜底；未安装时优雅 SKIP（exit 0）。
+- mock 服务器由 runner 启动/停止（按端口 8765 清理），产物全在临时目录。
+
+## 静态分析（手工运行）
+
+```powershell
+cl /nologo /utf-8 /W4 /analyze /wd28301 /c src\<file>.c
+```
+
+- `/wd28301` 抑制 SDK 头的 intrinsic 注解噪音；C6262（栈用量 16KB 阈值）对桌面程序
+  一律误报，忽略。
+- 价值集中在 C6001/C6011（未初始化）、C6386/C6385（越界）、C4701（局部变量）。
+  **每条都要人工核实代码路径再修**——追加/扩容路径上的 memset、clamp 不变量、
+  守卫变量都能构成误报证明。误报要有路径证明才放过，不要因为「读起来像误报」就放过。
+- 已修缺陷与误报的完整清单见会话报告《MSVC静态审计报告》。
+
+## 已知的排障陷阱（历史记录）
+
+1. **CJK 路径 remove**：CRT ANSI `remove()` 按活动代码页解释 UTF-8 字节，删除的是
+   另一个名字——真实文件残留且无报错。凡路径可能含 CJK，创建/删除必须配对使用
+   `np_ai_write_context` / `np_ai_remove`（或同类宽字符封装）。
+2. **ninja 直调 cl.exe**：不会跑 vcvars，需要 INCLUDE/LIB/PATH 环境变量；
+   `quality_gate.ps1` / `run_e2e.ps1` 内置了「最新 edition/toolset + SDK」自动发现，
+   不要假设裸 `ninja` 可用。
+3. **gflags 写注册表需管理员**：无提权环境用 `-HardHeap` 方案替代，不要反复尝试提权。
+4. **Windows Kits Debuggers 路径**：gflags/cdb 在
+   `C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\`，不在 PATH 上。
