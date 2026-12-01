@@ -118,6 +118,19 @@ np_x3_status_t np_x3_search(const np_x3_sources_t *ss,
 /* 审计摘要文本（候选，供人读）。缓冲不足整条拒绝。 */
 bool np_x3_audit_render(const np_x3_audit_t *a, char *out, size_t cap);
 
+/* 以下三个是 np_x3_search 内部使用的同一套门禁原语，公开给真实 API 适配层
+ * 复用，避免适配器另写一份 URL/域名/哈希解析而产生语义漂移。 */
+/* 域名白名单（逗号分隔后缀；空 = 全拒绝）。 */
+bool np_x3_host_allowed(const char *allow, const char *url);
+/* 用已编码的查询词填充 URL 模板（必须含 {query}）。 */
+bool np_x3_build_url(const np_x3_source_t *s, const char *q,
+                     char *out, size_t cap);
+/* 在 JSON 的 items/results 数组中解析命中；无 sha256/域名不符者计入 rejected。 */
+int np_x3_parse_hits(const char *json, size_t len, const np_x3_source_t *s,
+                     const char *q, np_x3_audit_t *a,
+                     np_skill_search_hit_t *hits, int cap);
+void np_x3_sort_hits(np_skill_search_hit_t *h, int n);
+
 /* 单行源配置：name|kind|endpoint|domain_allow|auth_ref|enabled|priority|timeout
  * 多个源用 ';' 分隔。config.ini x3src 键；任一源非法整体拒绝。 */
 bool np_x3_sources_save(const np_x3_sources_t *ss, char *out, size_t cap);

@@ -230,13 +230,20 @@ bool np_x3_route(const np_x3_sources_t *ss, const np_gd_signal_t *sig,
     memset(out, 0, sizeof *out);
     memcpy(out->query, q, strlen(q) + 1);
 
-    /* 按 priority 降序（同优先级按表序稳定），只纳入启用项。 */
+    /* 按 priority 降序（同优先级按表序稳定），只纳入启用项。
+     * 比较必须用「已排入 order 的源」的 priority，不能拿原表下标——
+     * 否则禁用内置源后，低优先级的新源会被排到高优先级源前面。 */
     for (i = 0; i < ss->n; i++) {
         if (!ss->it[i].enabled) continue;
         if (!source_valid(&ss->it[i])) return false;
-        for (j = n; j > 0 &&
-             ss->it[j - 1].priority < ss->it[i].priority; j--)
+        j = n;
+        while (j > 0) {
+            const np_x3_source_t *prev =
+                np_x3_source_get(ss, out->order[j - 1]);
+            if (!prev || prev->priority >= ss->it[i].priority) break;
             memcpy(out->order[j], out->order[j - 1], 48);
+            j--;
+        }
         memcpy(out->order[j], ss->it[i].name, strlen(ss->it[i].name) + 1);
         n++;
     }
@@ -245,7 +252,7 @@ bool np_x3_route(const np_x3_sources_t *ss, const np_gd_signal_t *sig,
 }
 
 /* ---------------------------------------------------------- URL 门禁 -- */
-static bool host_allowed(const char *allow, const char *url)
+bool np_x3_host_allowed(const char *allow, const char *url)
 {
     const char *p = strstr(url, "://");
     char host[256];
@@ -284,7 +291,7 @@ static bool host_allowed(const char *allow, const char *url)
     return false;
 }
 
-static bool build_url(const np_x3_source_t *s, const char *q, char *out, size_t cap)
+bool np_x3_build_url(const np_x3_source_t *s, const char *q, char *out, size_t cap)
 {
     const char *p = s->endpoint;
     size_t n = 0;
@@ -367,10 +374,10 @@ static bool next_object(const char *json, size_t end, size_t *pos,
     return false;
 }
 
-static int parse_json_hits(const char *json, size_t len,
-                           const np_x3_source_t *s, const char *q,
-                           np_x3_audit_t *a,
-                           np_skill_search_hit_t *hits, int cap)
+int np_x3_parse_hits(const char *json, size_t len,
+                     const np_x3_source_t *s, const char *q,
+                     np_x3_audit_t *a,
+                     np_skill_search_hit_t *hits, int cap)
 {
     static const char *arrays[] = { "items", "results" };
     size_t ai;
@@ -394,7 +401,7 @@ static int parse_json_hits(const char *json, size_t len,
             if (!sha[0])
                 (void)np_sp_json_string(json, ast, alen, "sha", sha, sizeof sha);
             if (!name[0] || !url[0] || !is_sha256(sha) ||
-                !host_allowed(s->domain_allow, url)) {
+                !np_x3_host_allowed(s->domain_allow, url)) {
                 a->rejected++;                  /* 哈希/域名/字段门禁 */
                 continue;
             }
@@ -411,7 +418,7 @@ static int parse_json_hits(const char *json, size_t len,
     return added;
 }
 
-static void sort_hits(np_skill_search_hit_t *h, int n)
+void np_x3_sort_hits(np_skill_search_hit_t *h, int n)
 {
     int i, j;
     for (i = 1; i < n; i++) {
@@ -452,8 +459,8 @@ np_x3_status_t np_x3_search(const np_x3_sources_t *ss,
         int n;
 
         if (!s || !s->enabled) continue;
-        if (!build_url(s, route.query, url, sizeof url)) continue;
-        if (!host_allowed(s->domain_allow, url)) {
+        if (!np_x3_build_url(s, route.query, url, sizeof url)) continue;
+        if (!np_x3_host_allowed(s->domain_allow, url)) {
             a.rejected++;
             continue;                          /* 域名门禁：换下一源 */
         }
@@ -465,12 +472,12 @@ np_x3_status_t np_x3_search(const np_x3_sources_t *ss,
         json = fetch(url, "GET", secret, s->timeout_sec, user, &status);
         a.status = status;
         if (!json) { st = NP_X3_ERR_SOURCE; continue; }
-        n = parse_json_hits(json, strlen(json), s, route.query, &a,
+        n = np_x3_parse_hits(json, strlen(json), s, route.query, &a,
                             tmp, cap < NP_X3_HITS_MAX ? cap : NP_X3_HITS_MAX);
         free(json);
         if (n > 0) {
             memcpy(hits, tmp, sizeof(np_skill_search_hit_t) * (size_t)n);
-            sort_hits(hits, n);
+            np_x3_sort_hits(hits, n);
             got = n;
             total = n;
             st = NP_X3_OK;

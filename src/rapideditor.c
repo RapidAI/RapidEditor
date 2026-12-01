@@ -85,6 +85,7 @@
 #include "np_mmv_backend.h"    /* D1: 默认 stb 解码后端（WebP 降级） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
+#include "np_x3api.h"          /* X3: 真实 API 适配（HTTP 状态/凭据/响应体门禁） */
 #include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
 #include "np_docconv.h"       /* 文档转换桥接（pandoc/LO headless，可选，注入式进程） */
 
@@ -995,6 +996,7 @@ typedef struct notepad {
     np_skill_search_hit_t x3_hits[NP_X3_HITS_MAX];
     int  x3_nhits, x3_sel;
     np_x3_audit_t x3_audit;
+    np_x3_api_result_t x3_api;            /* 真实 API 适配结果（含脱敏错误） */
     char x3_audit_text[NP_X3_AUDIT_CAP];
     char x3_dir[NP_PATH_CAP];            /* 本地已解压包目录 */
     np_skill_store_t *x3_store;
@@ -8245,7 +8247,8 @@ static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
                .description = "补齐 X3 缺失的「搜索源路由」：由能力缺口生成查询，"
                               "按优先级尝试内置/企业镜像源；无 sha256 或域名不在白名单的命中一律拒绝。"
                               "本对话框不直接下载执行包——请自行下载解压到本地目录，"
-                              "再用命中的哈希交给 np_skillmgr 验包安装。内置源默认空白名单，不联网。",
+                              "再用命中的哈希交给 np_skillmgr 验包安装。内置源默认空白名单，不联网。"
+                              "「真实 API 搜索」额外校验凭据、HTTP 状态与响应体上限，缺凭据一律不发请求。",
                .width = 820) {
         char line[640];
         cui_text(ui, "搜索源（点按启停；空白名单 = 永不请求）",
@@ -8285,10 +8288,37 @@ static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
                                         : np_x3_status_name(st),
                          st == NP_X3_OK ? CUI_TONE_SUCCESS : CUI_TONE_WARNING);
             }
+            if (cui_button(ui, "真实 API 搜索", .size = CUI_SIZE_SM)) {
+                np_gd_signal_t sig;
+                np_x3_api_status_t as;
+                memset(&sig, 0, sizeof sig);
+                snprintf(sig.task, sizeof sig.task, "%s", a->x3_task);
+                snprintf(sig.failure, sizeof sig.failure, "%s", a->x3_failure);
+                as = np_x3_api_search(&a->x3_sources, &sig,
+                                      np_sp_ui_fetch, np_sp_ui_resolve, a,
+                                      a->x3_hits, NP_X3_HITS_MAX,
+                                      &a->x3_api);
+                a->x3_nhits = (as == NP_X3_API_OK) ? a->x3_api.hits : 0;
+                a->x3_sel = -1;
+                a->x3_audit = a->x3_api.audit;
+                snprintf(a->x3_audit_text, sizeof a->x3_audit_text, "%s%s%s",
+                         a->x3_api.summary,
+                         a->x3_api.error[0] ? " · " : "", a->x3_api.error);
+                {
+                    char why[384];
+                    snprintf(why, sizeof why, "%s%s",
+                             np_x3_api_status_name(as),
+                             a->x3_api.error[0] ? a->x3_api.error : "");
+                    np_toast(a, as == NP_X3_API_OK ? "真实 API 命中" : "API 搜索拒绝",
+                             why, as == NP_X3_API_OK ? CUI_TONE_SUCCESS
+                                                    : CUI_TONE_WARNING);
+                }
+            }
             if (cui_button(ui, "清空结果", .size = CUI_SIZE_SM)) {
                 a->x3_nhits = 0; a->x3_sel = -1;
                 a->x3_audit_text[0] = '\0';
                 memset(&a->x3_audit, 0, sizeof a->x3_audit);
+                memset(&a->x3_api, 0, sizeof a->x3_api);
             }
         }
         if (a->x3_audit_text[0]) {
@@ -18164,6 +18194,7 @@ int main(int argc, char **argv) {
     g.x3_audit_text[0] = '\0';
     g.x3_dir[0] = '\0';
     memset(&g.x3_audit, 0, sizeof g.x3_audit);
+    memset(&g.x3_api, 0, sizeof g.x3_api);
     g.x3_store = np_skill_store_open(NULL);
     /* 文档转换桥接：默认禁用、exe 空白，不执行任何外部进程 */
     g.dlg_docconv = false;

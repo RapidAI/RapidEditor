@@ -96,6 +96,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_layout.c
                # X3 Skill/MCP 搜索源路由补齐（注入式 transport，缺口→查询→多源→命中）
                src/np_skillsearch.c
+               # X3 真实搜索 API 适配层（HTTP 状态/凭据/响应体门禁，transport 仍注入）
+               src/np_x3api.c
                # F5 格式路径语法与证据回跳（三种语法→字节区间→B5 Citation→本地回读）
                src/np_f5path.c
                # F2→F5 端到端证据回跳联调（解包部件到内存 + 节点白名单 + 偏移交叉校验）

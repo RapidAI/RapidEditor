@@ -128,6 +128,32 @@ static void test_route(void)
     CHECK(r.order_n == 3);
     CHECK(strcmp(r.order[0], "enterprise-mirror") == 0);
 
+    /* 禁用内置源后，新增源仍按 priority 排序（曾按原表下标比较导致倒序） */
+    {
+        np_x3_source_t s;
+        np_x3_sources_init(&ss);
+        (void)np_x3_source_set_enabled(&ss, "skillhub", false);
+        (void)np_x3_source_set_enabled(&ss, "github", false);
+        (void)np_x3_source_set_enabled(&ss, "enterprise-mirror", false);
+        memset(&s, 0, sizeof s);
+        snprintf(s.name, sizeof s.name, "low");
+        s.kind = NP_X3_SRC_CUSTOM;
+        snprintf(s.endpoint, sizeof s.endpoint, "https://low.example/api?q={query}");
+        snprintf(s.domain_allow, sizeof s.domain_allow, "low.example");
+        snprintf(s.auth_ref, sizeof s.auth_ref, "-");
+        s.enabled = true; s.priority = 80; s.timeout_sec = 5;
+        CHECK(np_x3_source_add(&ss, &s));
+        snprintf(s.name, sizeof s.name, "high");
+        snprintf(s.endpoint, sizeof s.endpoint, "https://high.example/api?q={query}");
+        snprintf(s.domain_allow, sizeof s.domain_allow, "high.example");
+        s.priority = 90;
+        CHECK(np_x3_source_add(&ss, &s));
+        CHECK(np_x3_route(&ss, &sig, &r));
+        CHECK(r.order_n == 2);
+        CHECK(strcmp(r.order[0], "high") == 0);
+        CHECK(strcmp(r.order[1], "low") == 0);
+    }
+
     /* 无启用源：合法空路由 */
     np_x3_sources_init(&ss);
     np_x3_source_set_enabled(&ss, "skillhub", false);
