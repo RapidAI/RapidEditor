@@ -419,7 +419,7 @@ static cui_terminal_result cui__terminal_ex_body(cui_ctx *ui, const char *id_str
     double page = (vh - 12) / lh, maxtop = CUI_MAX(0.0, rows_total - page);
     cui_interact vr = cui__interact(ui, vid, CUI_IF_DRAG);
     if (ui->scroll_target == wid && ui->scroll_dy != 0) {
-        st->top -= ui->scroll_dy * 3;
+        st->top -= cui__wheel_min_notch(ui->scroll_dy) * 3;
         st->follow = st->top >= maxtop - 0.5;
         ui->scroll_dy = 0;
     }

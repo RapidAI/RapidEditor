@@ -598,13 +598,13 @@ void cui__set_cursor(cui_ctx *ui, cui_cursor c) { ui->cursor = c; }
 /** Consume the vertical input routed to a control independently of the horizontal axis. */
 float cui__take_vertical_wheel(cui_ctx *ui, cui_id id) {
     if (ui->scroll_target == id) {
-        float delta = ui->scroll_dy;
+        float delta = cui__wheel_min_notch(ui->scroll_dy);
         ui->scroll_dy = 0;
         return delta;
     }
     cui__vertical_wheel *vertical = cui__state_lazy(ui, id ^ CUI__VERTICAL_WHEEL_STATE, sizeof *vertical, false);
     if (!vertical || vertical->frame != ui->frame) return 0;
-    float delta = vertical->delta;
+    float delta = cui__wheel_min_notch(vertical->delta);
     vertical->delta = 0;
     return delta;
 }

@@ -1221,16 +1221,12 @@ int cui__scroll_begin_ex(cui_ctx *ui, cui_id id, const cui_box *box, bool horizo
         float dy = ui->scroll_dy, dx = ui->scroll_dx;
         bool sideways = (ui->mods & CUI_MOD_SHIFT) && horizontal && dx == 0;
         if (sideways) { dx = dy; dy = 0; }
+        /* All scroll areas share one wheel floor: tiny trackpad deltas get
+         * at least one notch of movement so no scroll area crawls. */
+        dy = cui__wheel_min_notch(dy);
+        dx = cui__wheel_min_notch(dx);
         if (dy != 0 && max_y > 0) {
-            float step = dy * line;
-            /* A trackpad may report tiny wheel deltas (0.05, 0.1): without a
-             * floor the body crawls a few pixels per gesture and the menu
-             * looks stuck. Scroll areas may opt into a minimum so one notch
-             * always moves at least a useful distance (menus: one row). */
-            float min_step = st->min_wheel_step;
-            if (min_step > 0 && fabsf(step) < min_step)
-                step = (step < 0 ? -1.0f : 1.0f) * min_step;
-            st->ty -= step;
+            st->ty -= dy * line;
             st->last_activity = ui->time;
             ui->scroll_dy = 0;
         }

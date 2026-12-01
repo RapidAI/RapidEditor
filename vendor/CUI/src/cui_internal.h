@@ -52,6 +52,16 @@
 
 static inline float cui__clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
 static inline float cui__lerp(float a, float b, float t) { return a + (b - a) * t; }
+/* A trackpad reports wheel deltas far below one notch (0.05, 0.1). Every
+ * row/cell based scroll consumer multiplies dy by its own per-notch amount,
+ * so give tiny deltas at least one notch's worth of movement, keeping the
+ * sign. Zoom and dial widgets deliberately do NOT use this: their dy is a
+ * continuous fine-adjustment value. */
+static inline float cui__wheel_min_notch(float dy) {
+    if (dy > 0.0f && dy < 1.0f) return 1.0f;
+    if (dy < 0.0f && dy > -1.0f) return -1.0f;
+    return dy;
+}
 static inline bool cui__rect_contains(cui_rect r, float x, float y) {
     return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
 }
@@ -356,7 +366,6 @@ typedef struct cui_scroll_state {
     float tx, ty;               /* target offset */
     float content_w, content_h; /* from last layout */
     float view_w, view_h;
-    float min_wheel_step;       /* 0 = plain dy*44; menus clamp one gesture to one row */
     float bar_t;                /* scrollbar visibility 0..1 */
     double last_activity;
     bool drag_y, drag_x;

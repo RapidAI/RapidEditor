@@ -161,9 +161,6 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
          * start at the top. */
         cui_scroll_state *ss = cui_state(ui, id ^ CUI__MENU_SCROLL_XOR, sizeof *ss);
         if (p->open && p->opened_frame == ui->frame) { ss->y = ss->ty = 0; }
-        /* A trackpad can report dy=0.05: 44*0.05 = 2px, so a long menu looks
-         * stuck. Guarantee at least one 32px menu row per wheel gesture. */
-        ss->min_wheel_step = 32;
         cui_box sb;
         memset(&sb, 0, sizeof sb);
         sb.height = CUI_FILL;

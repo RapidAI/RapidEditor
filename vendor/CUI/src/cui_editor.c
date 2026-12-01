@@ -1367,7 +1367,7 @@ static void cui__edf_pointer(cui__edf *f) {
     }
     if (!ui->mdown[0]) st->drag = st->bar_drag = 0;
     if (ui->scroll_target == f->sid && (ui->scroll_dy != 0 || ui->scroll_dx != 0)) {
-        float dy = ui->scroll_dy, dx = ui->scroll_dx;
+        float dy = cui__wheel_min_notch(ui->scroll_dy), dx = cui__wheel_min_notch(ui->scroll_dx);
         if (f->shift && dx == 0) { dx = dy; dy = 0; }
         st->sy -= (double)dy * f->lh * 3;
         st->sx -= dx * 44;

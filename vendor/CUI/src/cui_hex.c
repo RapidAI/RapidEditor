@@ -395,7 +395,7 @@ static void cui__hxf_pointer(cui__hxf *f) {
     }
     if (!ui->mdown[0]) s->dragging = s->bar_drag = false;
     if (ui->scroll_target == f->sid && ui->scroll_dy != 0 && f->max_top > 0) {
-        s->target -= (double)ui->scroll_dy * 3.0;
+        s->target -= (double)cui__wheel_min_notch(ui->scroll_dy) * 3.0;
         s->last_activity = ui->time;
         ui->scroll_dy = 0;   /* consumed */
     }

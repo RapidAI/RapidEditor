@@ -1226,7 +1226,7 @@ static void cui__em_pointer(cui__em_frame *f) {
     f->hover = -1;
     if (pr.w > 0 && gr.hovered && !st->dragging) f->hover = cui__em_item_at(&f->g, ui->mx - pr.x, ui->my - pr.y + st->top);
     if (ui->scroll_target == f->wid && ui->scroll_dy != 0) {
-        st->target = CUI_CLAMP(st->target - ui->scroll_dy * 48, 0, f->maxtop);
+        st->target = CUI_CLAMP(st->target - cui__wheel_min_notch(ui->scroll_dy) * 48, 0, f->maxtop);
         st->top = st->target; st->animating = false;
         ui->scroll_dy = 0;
     }
