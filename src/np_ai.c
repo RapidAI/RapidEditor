@@ -48,7 +48,7 @@ static FILE *np_ai_fopen(const char *path, const char *mode) {
 #endif
 }
 
-static void np_ai_remove_file(const char *path) {
+void np_ai_remove(const char *path) {
 #ifdef _WIN32
     if (!path) return;
     int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
@@ -134,7 +134,7 @@ bool np_ai_exec_timeout_cancel(const char *tpl, const char *ctx_path,
         return false;
     }
     /* Remove a stale result so we never show a previous answer on failure. */
-    np_ai_remove_file(out_path);
+    np_ai_remove(out_path);
 
     int rc = -1;
 #ifdef _WIN32
@@ -252,7 +252,7 @@ bool np_ai_exec_stream(const char *tpl, const char *ctx_path, const char *out_pa
         if (err && err_cap) snprintf(err, err_cap, "命令模板过长");
         return false;
     }
-    np_ai_remove_file(out_path);
+    np_ai_remove(out_path);
 
     /* Offset into the result file already delivered to on_delta. */
     size_t offset = 0;

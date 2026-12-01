@@ -46,3 +46,7 @@ big-*.log
 *.log
 !docs/*.log
 .cache/
+
+# Test-suite scratch residue (tests that run with CWD=repo root)
+*.tmp
+.s1test_root/

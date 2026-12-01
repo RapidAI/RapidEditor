@@ -47,7 +47,7 @@ int main(void) {
     char rb[128];
     long n = np_ai_read_result(p, rb, sizeof rb);
     CHECK(n > 0 && strcmp(rb, "hello AI 中文") == 0, "read context back utf-8");
-    remove(p);
+    np_ai_remove(p);
 
 #ifdef _WIN32
     /* CJK path round-trip: execute a command whose output path has Chinese
@@ -63,7 +63,7 @@ int main(void) {
         char res[128];
         long rn = np_ai_read_result(outp, res, sizeof res);
         CHECK(rn > 0 && strstr(res, "agent-ok"), "CJK path result read back");
-        remove(ctx); remove(outp);
+        np_ai_remove(ctx); np_ai_remove(outp);
     }
     /* Timeout: a sleeping command must be killed and must NOT inherit a stale
      * result. Pre-create a result file to confirm it is removed first. */
@@ -81,7 +81,7 @@ int main(void) {
         FILE *chk = fopen(outp, "rb");
         CHECK(chk == NULL, "stale result removed, late output not written");
         if (chk) fclose(chk);
-        remove(ctx); remove(outp);
+        np_ai_remove(ctx); np_ai_remove(outp);
     }
 #endif
 
@@ -107,7 +107,7 @@ int main(void) {
         CHECK(strstr(g_seen, "A") && strstr(g_seen, "C"),
               "stream delivered both early and late deltas");
         CHECK(g_calls >= 2, "stream invoked delta callback more than once");
-        remove(ctx); remove(outp);
+        np_ai_remove(ctx); np_ai_remove(outp);
     }
     /* Cancel via delta callback: stop early, keep partial output. */
     {
@@ -130,7 +130,7 @@ int main(void) {
         char res[128];
         long rn = np_ai_read_result(outp, res, sizeof res);
         CHECK(rn > 0 && strstr(res, "FIRST"), "stream cancel keeps partial output");
-        remove(ctx); remove(outp);
+        np_ai_remove(ctx); np_ai_remove(outp);
     }
 #endif
 

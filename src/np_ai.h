@@ -24,6 +24,12 @@ extern "C" {
 /* Write `text` (UTF-8) to `path`; returns true on success. */
 bool np_ai_write_context(const char *path, const char *text);
 
+/* Remove the file at `path`. Paths may contain CJK characters: on Windows
+ * the CRT's ANSI remove() interprets them in the active code page, so this
+ * uses the UTF-16 variant. Use this (not remove()) on any path handed to
+ * the np_ai_* helpers so create/remove stay name-consistent. */
+void np_ai_remove(const char *path);
+
 /* Substitute {file}/{out} placeholders in `tpl` into `cmd`, then run it.
  * On Windows the console window is hidden (CREATE_NO_WINDOW). Returns true
  * when the command produced a non-empty result file. `err` receives a short
