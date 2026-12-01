@@ -1012,6 +1012,7 @@ typedef struct notepad {
     char dc_dst[NP_DCV_PATH_CAP];
     int  dc_fmt;                         /* np_dcv_fmt_t 目标格式 */
     int  dc_backend;                     /* -1 = 自动 */
+    int  dc_wiz_step;                    /* docconv 向导步骤 0=后端 1=任务 2=预览执行 */
     np_dcv_job_t dc_job;                  /* ~7KB：规划结果 */
     np_dcv_result_t dc_res;               /* ~4KB：执行结果 */
     char dc_preview[2048];
@@ -8191,166 +8192,207 @@ static bool np_dcv_ui_search(const char *name, char *out, size_t cap, void *user
     return false;
 }
 
+/* 规划并检查降级：向导第 2→3 步与「重新规划」共用（避免双实现漂移）。 */
+static void np_dcv_ui_plan(notepad *a, const char *const *be_items, int nbe) {
+    const char *be = a->dc_backend > 0 && a->dc_backend < nbe
+                   ? be_items[a->dc_backend] : NULL;
+    np_dcv_status_t st = np_dcv_plan(&a->dc_reg, a->dc_src,
+                                     (np_dcv_fmt_t)a->dc_fmt, a->dc_dst,
+                                     be, &a->dc_job, a->dc_preview,
+                                     sizeof a->dc_preview);
+    if (st == NP_DCV_OK) {
+        (void)np_dcv_job_render(&a->dc_job, a->dc_preview,
+                                sizeof a->dc_preview);
+        np_toast(a, "转换计划就绪", "已生成 argv 向量，待确认执行",
+                 CUI_TONE_SUCCESS);
+    } else {
+        snprintf(a->dc_preview, sizeof a->dc_preview, "[%s] %s",
+                 np_dcv_status_name(st),
+                 a->dc_preview[0] ? a->dc_preview : "无可用转换计划");
+        np_toast(a, "未能规划", np_dcv_status_name(st), CUI_TONE_WARNING);
+    }
+}
+
 static void np_docconv_dialog(notepad *a, cui_ctx *ui) {
     if (!a->dlg_docconv) return;
+    /* 宽度自适应：窄窗口收窄到视口内，避免横向出框。 */
+    float dcvw = 860;
+    {
+        cui_vec2 dcvp = cui_viewport_size(ui);
+        if (dcvp.x > 480.0f && dcvp.x < 100000.0f && dcvp.x - 48.0f < dcvw)
+            dcvw = dcvp.x - 48.0f;
+    }
+    if (a->dc_wiz_step < 0 || a->dc_wiz_step > 2) a->dc_wiz_step = 0;
     cui_dialog(ui, "文档转换桥接（本地进程 · 可选）", &a->dlg_docconv,
                .description = "按需、可选：为 pandoc / LibreOffice 配置本机可执行路径后，"
                               "按 argv 向量调用本地进程转换，只传本地文件路径、不上传内容。"
                               "未配置或未启用时自动降级为内置 XML/ZIP 解析（F2/F5）。"
-                              "所有结果为候选·待确认，源文件不会被覆盖。",
-               .width = 860) {
+                              "所有结果为候选·待确认，源文件不会被覆盖。三步向导：后端 → 任务 → 预览执行。",
+               .width = dcvw) {
         const char *fmt_items[NP_DCV_FMT_COUNT];
         const char *be_items[NP_DCV_BACKENDS_MAX + 1];
         int nbe = 0, i;
+        static const char *const wiz_names[3] = { "后端", "转换任务", "预览与执行" };
+        char hdr[96];
         for (i = 0; i < NP_DCV_FMT_COUNT; i++) fmt_items[i] = np_dcv_fmt_name((np_dcv_fmt_t)i);
         be_items[nbe++] = "自动选择";
         for (i = 0; i < a->dc_reg.n && i < NP_DCV_BACKENDS_MAX; i++)
             be_items[nbe++] = a->dc_reg.items[i].name;
 
-        cui_text(ui, "后端配置（exe 路径为本机绝对路径；空白名单不联网；默认禁用）",
-                 .size = 13, .font = CUI_FONT_MEDIUM);
-        for (i = 0; i < a->dc_reg.n && i < NP_DCV_BACKENDS_MAX; i++) {
-            np_dcv_backend_t *b = &a->dc_reg.items[i];
-            char label[160];
-            snprintf(label, sizeof label, "%s · exe", b->name);
-            cui_text(ui, b->note, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
-            cui_input(ui, "dc-exe", b->exe, sizeof b->exe, .label = label, .width = CUI_FILL);
-            cui_input(ui, "version", b->version, sizeof b->version,
-                      .label = "版本（可选）", .width = 220);
-            if (cui_checkbox(ui, "启用", &b->enabled)) {
-                np_dcv_enable(&a->dc_reg, b->name, b->enabled);
-                /* 若 exe 为空，np_dcv_enable 会拒绝启用，回退显示 */
-                if (!b->exe[0]) b->enabled = false;
-            }
-        }
+        snprintf(hdr, sizeof hdr, "步骤 %d/3 · %s", a->dc_wiz_step + 1,
+                 wiz_names[a->dc_wiz_step]);
+        cui_text(ui, hdr, .size = 13, .font = CUI_FONT_MEDIUM);
 
-        /* 自动探测：只发现（存在性判断 + PATH 搜索），不执行、不安装。 */
-        cui_row(ui, .width = CUI_FILL, .gap = 6) {
-            if (cui_button(ui, "自动探测后端", .size = CUI_SIZE_SM)) {
-                a->dcv_probed = np_dcvp_probe(&a->dc_reg,
-                                              np_dcv_ui_exists, np_dcv_ui_search,
-                                              NULL, &a->dcv_probe);
-                if (!a->dcv_probed)
-                    np_toast(a, "探测失败", "内部错误", CUI_TONE_WARNING);
+        if (a->dc_wiz_step == 0) {
+            /* —— 第 1 步：后端发现与启用（紧凑：exe + 版本/启用 各一行）—— */
+            for (i = 0; i < a->dc_reg.n && i < NP_DCV_BACKENDS_MAX; i++) {
+                np_dcv_backend_t *b = &a->dc_reg.items[i];
+                char label[160];
+                snprintf(label, sizeof label, "%s · exe", b->name);
+                cui_text(ui, b->note, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+                cui_input(ui, "dc-exe", b->exe, sizeof b->exe, .label = label, .width = CUI_FILL);
+                cui_row(ui, .width = CUI_FILL, .gap = 8) {
+                    cui_input(ui, "version", b->version, sizeof b->version,
+                              .label = "版本（可选）", .width = 220);
+                    if (cui_checkbox(ui, "启用", &b->enabled)) {
+                        np_dcv_enable(&a->dc_reg, b->name, b->enabled);
+                        /* 若 exe 为空，np_dcv_enable 会拒绝启用，回退显示 */
+                        if (!b->exe[0]) b->enabled = false;
+                    }
+                }
             }
-            if (a->dcv_probed && cui_button(ui, "清除探测结果", .size = CUI_SIZE_SM,
-                                            .variant = CUI_BUTTON_GHOST))
-                a->dcv_probed = false;
-        }
-        if (a->dcv_probed) {
-            for (i = 0; i < a->dcv_probe.n && i < NP_DCV_BACKENDS_MAX; i++) {
-                np_dcvp_hit_t *h = &a->dcv_probe.items[i];
-                const char *tone = h->found ? "✔ " : "✘ ";
+
+            /* 自动探测：只发现（存在性判断 + PATH 搜索），不执行、不安装。 */
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "自动探测后端", .size = CUI_SIZE_SM)) {
+                    a->dcv_probed = np_dcvp_probe(&a->dc_reg,
+                                                  np_dcv_ui_exists, np_dcv_ui_search,
+                                                  NULL, &a->dcv_probe);
+                    if (!a->dcv_probed)
+                        np_toast(a, "探测失败", "内部错误", CUI_TONE_WARNING);
+                }
+                if (a->dcv_probed && cui_button(ui, "清除探测结果", .size = CUI_SIZE_SM,
+                                                .variant = CUI_BUTTON_GHOST))
+                    a->dcv_probed = false;
+            }
+            if (a->dcv_probed) {
+                for (i = 0; i < a->dcv_probe.n && i < NP_DCV_BACKENDS_MAX; i++) {
+                    np_dcvp_hit_t *h = &a->dcv_probe.items[i];
+                    const char *tone = h->found ? "✔ " : "✘ ";
+                    char line[NP_DCV_NOTE_CAP + NP_DCV_PATH_CAP + 96];
+                    snprintf(line, sizeof line, "%s%s：%s",
+                             tone, h->backend,
+                             h->found ? h->exe : h->note);
+                    cui_text(ui, line, .size = 11,
+                             .color = h->found ? CUI_COLOR_FOREGROUND
+                                               : CUI_COLOR_TEXT_MUTED,
+                             .nowrap = false);
+                    if (h->found && h->origin != NP_DCVP_HIT_NONE &&
+                        cui_button(ui, "设为默认", .size = CUI_SIZE_SM)) {
+                        if (np_dcvp_apply(&a->dc_reg, &a->dcv_probe, h->backend))
+                            np_toast(a, "已设为默认", h->backend, CUI_TONE_SUCCESS);
+                        else
+                            np_toast(a, "未能应用",
+                                     "已手动配置或路径非法", CUI_TONE_WARNING);
+                    }
+                }
+            }
+
+            /* 辅助探测：LaTeX 只影响 pandoc 的 PDF 输出，不占后端注册表槽位。 */
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "探测 pdflatex（PDF 后端）", .size = CUI_SIZE_SM,
+                               .variant = CUI_BUTTON_GHOST)) {
+                    a->dcv_pdf_probed = np_dcvp_probe_tool("pdflatex",
+                                                           np_dcv_ui_exists,
+                                                           np_dcv_ui_search,
+                                                           NULL, &a->dcv_pdf_hit);
+                }
+                if (a->dcv_pdf_probed && cui_button(ui, "清除", .size = CUI_SIZE_SM,
+                                                    .variant = CUI_BUTTON_GHOST))
+                    a->dcv_pdf_probed = false;
+            }
+            if (a->dcv_pdf_probed) {
+                const np_dcvp_hit_t *h = &a->dcv_pdf_hit;
                 char line[NP_DCV_NOTE_CAP + NP_DCV_PATH_CAP + 96];
-                snprintf(line, sizeof line, "%s%s：%s",
-                         tone, h->backend,
+                snprintf(line, sizeof line, "%spdflatex：%s",
+                         h->found ? "✔ " : "✘ ",
                          h->found ? h->exe : h->note);
                 cui_text(ui, line, .size = 11,
                          .color = h->found ? CUI_COLOR_FOREGROUND
                                            : CUI_COLOR_TEXT_MUTED,
                          .nowrap = false);
-                if (h->found && h->origin != NP_DCVP_HIT_NONE &&
-                    cui_button(ui, "设为默认", .size = CUI_SIZE_SM)) {
-                    if (np_dcvp_apply(&a->dc_reg, &a->dcv_probe, h->backend))
-                        np_toast(a, "已设为默认", h->backend, CUI_TONE_SUCCESS);
-                    else
-                        np_toast(a, "未能应用",
-                                 "已手动配置或路径非法", CUI_TONE_WARNING);
+                cui_text(ui, h->found
+                             ? "pandoc 的 md/html → PDF 输出可用。"
+                             : "未装 LaTeX 只影响 PDF 输出，其余格式转换不受影响。",
+                         .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+            }
+        } else if (a->dc_wiz_step == 1) {
+            /* —— 第 2 步：转换任务 —— */
+            cui_input(ui, "dc-src", a->dc_src, sizeof a->dc_src,
+                      .label = "源文件（本地路径）", .placeholder = "D:/docs/report.md",
+                      .width = CUI_FILL);
+            if (cui_button(ui, "选择源文件…", .variant = CUI_BUTTON_GHOST)) {
+                char path[NP_DCV_PATH_CAP];
+                if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                        .kind = CUI_FILE_OPEN, .title = "选择待转换文档",
+                        .filter_name = "文档 (*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx)",
+                        .filter = "*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx" },
+                        path, sizeof path)) {
+                    snprintf(a->dc_src, sizeof a->dc_src, "%s", path);
+                    a->dc_fmt = (int)np_dcv_fmt_from_ext(path);
+                    if (a->dc_fmt >= NP_DCV_FMT_COUNT) a->dc_fmt = (int)NP_DCV_FMT_PDF;
                 }
             }
-        }
-
-        /* 辅助探测：LaTeX 只影响 pandoc 的 PDF 输出，不占后端注册表槽位。 */
-        cui_row(ui, .width = CUI_FILL, .gap = 6) {
-            if (cui_button(ui, "探测 pdflatex（PDF 后端）", .size = CUI_SIZE_SM,
-                           .variant = CUI_BUTTON_GHOST)) {
-                a->dcv_pdf_probed = np_dcvp_probe_tool("pdflatex",
-                                                       np_dcv_ui_exists,
-                                                       np_dcv_ui_search,
-                                                       NULL, &a->dcv_pdf_hit);
+            cui_select(ui, "dc-fmt", fmt_items, NP_DCV_FMT_COUNT, &a->dc_fmt,
+                       .label = "目标格式", .width = 240);
+            cui_input(ui, "dc-dst", a->dc_dst, sizeof a->dc_dst,
+                      .label = "输出路径（必须与源文件不同）", .placeholder = "D:/out/report.pdf",
+                      .width = CUI_FILL);
+            cui_select(ui, "dc-be", be_items, nbe, &a->dc_backend,
+                       .label = "后端", .width = 240);
+            cui_text(ui, "点「下一步」自动生成转换计划并检查降级；"
+                         "留空后端 = 未配置时按内置 XML/ZIP 解析（F2/F5）。",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+        } else {
+            /* —— 第 3 步：argv 预览与执行 —— */
+            cui_text(ui, "argv 预览（本地命令，不含 shell 元字符）",
+                     .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            cui_textarea(ui, "dc-preview", a->dc_preview, sizeof a->dc_preview,
+                         .height = 110);
+            cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                if (cui_button(ui, "重新规划", .size = CUI_SIZE_SM,
+                               .variant = CUI_BUTTON_GHOST))
+                    np_dcv_ui_plan(a, be_items, nbe);
+                if (cui_button(ui, "执行本地转换", .size = CUI_SIZE_SM)) {
+                    np_dcv_status_t st = np_dcv_run(&a->dc_job, np_dcv_ui_run, NULL,
+                                                    &a->dc_res);
+                    (void)st;
+                    (void)np_dcv_render(&a->dc_res, a->dc_result_text,
+                                        sizeof a->dc_result_text);
+                    np_toast(a, "转换结束", np_dcv_status_name(a->dc_res.status),
+                             a->dc_res.status == NP_DCV_OK ? CUI_TONE_SUCCESS
+                                                           : CUI_TONE_WARNING);
+                }
             }
-            if (a->dcv_pdf_probed && cui_button(ui, "清除", .size = CUI_SIZE_SM,
-                                                .variant = CUI_BUTTON_GHOST))
-                a->dcv_pdf_probed = false;
+            cui_text(ui, "执行结果", .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+            cui_textarea(ui, "dc-result", a->dc_result_text, sizeof a->dc_result_text,
+                         .height = 130);
         }
-        if (a->dcv_pdf_probed) {
-            const np_dcvp_hit_t *h = &a->dcv_pdf_hit;
-            char line[NP_DCV_NOTE_CAP + NP_DCV_PATH_CAP + 96];
-            snprintf(line, sizeof line, "%spdflatex：%s",
-                     h->found ? "✔ " : "✘ ",
-                     h->found ? h->exe : h->note);
-            cui_text(ui, line, .size = 11,
-                     .color = h->found ? CUI_COLOR_FOREGROUND
-                                       : CUI_COLOR_TEXT_MUTED,
-                     .nowrap = false);
-            cui_text(ui, h->found
-                         ? "pandoc 的 md/html → PDF 输出可用。"
-                         : "未装 LaTeX 只影响 PDF 输出，其余格式转换不受影响。",
-                     .size = 10, .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
-        }
-        cui_text(ui, "转换任务", .size = 13, .font = CUI_FONT_MEDIUM);
-        cui_input(ui, "dc-src", a->dc_src, sizeof a->dc_src,
-                  .label = "源文件（本地路径）", .placeholder = "D:/docs/report.md",
-                  .width = CUI_FILL);
-        if (cui_button(ui, "选择源文件…", .variant = CUI_BUTTON_GHOST)) {
-            char path[NP_DCV_PATH_CAP];
-            if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
-                    .kind = CUI_FILE_OPEN, .title = "选择待转换文档",
-                    .filter_name = "文档 (*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx)",
-                    .filter = "*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx" },
-                    path, sizeof path)) {
-                snprintf(a->dc_src, sizeof a->dc_src, "%s", path);
-                a->dc_fmt = (int)np_dcv_fmt_from_ext(path);
-                if (a->dc_fmt >= NP_DCV_FMT_COUNT) a->dc_fmt = (int)NP_DCV_FMT_PDF;
-            }
-        }
-        cui_select(ui, "dc-fmt", fmt_items, NP_DCV_FMT_COUNT, &a->dc_fmt,
-                   .label = "目标格式", .width = 240);
-        cui_input(ui, "dc-dst", a->dc_dst, sizeof a->dc_dst,
-                  .label = "输出路径（必须与源文件不同）", .placeholder = "D:/out/report.pdf",
-                  .width = CUI_FILL);
-        cui_select(ui, "dc-be", be_items, nbe, &a->dc_backend,
-                   .label = "后端", .width = 240);
-
-        if (cui_button(ui, "规划并检查降级")) {
-            const char *be = a->dc_backend > 0 && a->dc_backend < nbe
-                           ? be_items[a->dc_backend] : NULL;
-            np_dcv_status_t st = np_dcv_plan(&a->dc_reg, a->dc_src,
-                                           (np_dcv_fmt_t)a->dc_fmt, a->dc_dst,
-                                           be, &a->dc_job, a->dc_preview,
-                                           sizeof a->dc_preview);
-            if (st == NP_DCV_OK) {
-                (void)np_dcv_job_render(&a->dc_job, a->dc_preview,
-                                       sizeof a->dc_preview);
-                np_toast(a, "转换计划就绪", "已生成 argv 向量，待确认执行",
-                         CUI_TONE_SUCCESS);
-            } else {
-                snprintf(a->dc_preview, sizeof a->dc_preview, "[%s] %s",
-                         np_dcv_status_name(st),
-                         a->dc_preview[0] ? a->dc_preview : "无可用转换计划");
-                np_toast(a, "未能规划", np_dcv_status_name(st), CUI_TONE_WARNING);
-            }
-        }
-        if (cui_button(ui, "执行本地转换")) {
-            np_dcv_status_t st = np_dcv_run(&a->dc_job, np_dcv_ui_run, NULL,
-                                          &a->dc_res);
-            (void)st;
-            (void)np_dcv_render(&a->dc_res, a->dc_result_text,
-                               sizeof a->dc_result_text);
-            np_toast(a, "转换结束", np_dcv_status_name(a->dc_res.status),
-                     a->dc_res.status == NP_DCV_OK ? CUI_TONE_SUCCESS
-                                                  : CUI_TONE_WARNING);
-        }
-        cui_text(ui, "argv 预览（本地命令，不含 shell 元字符）",
-                 .size = 12, .color = CUI_COLOR_TEXT_MUTED);
-        cui_textarea(ui, "dc-preview", a->dc_preview, sizeof a->dc_preview,
-                     .height = 80);
-        cui_text(ui, "执行结果", .size = 12, .color = CUI_COLOR_TEXT_MUTED);
-        cui_textarea(ui, "dc-result", a->dc_result_text, sizeof a->dc_result_text,
-                     .height = 100);
 
         cui_dialog_footer(ui) {
-            if (cui_button(ui, "关闭")) a->dlg_docconv = false;
+            if (a->dc_wiz_step > 0 &&
+                cui_button(ui, "上一步", .size = CUI_SIZE_SM))
+                a->dc_wiz_step--;
+            if (a->dc_wiz_step == 1 &&
+                cui_button(ui, "下一步（自动规划）", .size = CUI_SIZE_SM)) {
+                np_dcv_ui_plan(a, be_items, nbe);
+                a->dc_wiz_step = 2;
+            } else if (a->dc_wiz_step == 0 &&
+                       cui_button(ui, "下一步", .size = CUI_SIZE_SM))
+                a->dc_wiz_step = 1;
+            if (cui_button(ui, "关闭", .size = CUI_SIZE_SM,
+                           .variant = CUI_BUTTON_GHOST))
+                a->dlg_docconv = false;
         }
     }
 }
