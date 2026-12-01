@@ -112,6 +112,15 @@ np_ox_status_t np_ox_parse_mem(const unsigned char *data, size_t len,
 /* 按 OPC 部件路径查找；未找到返回 NULL。 */
 const np_ox_part_t *np_ox_find_part(const np_ox_doc_t *d, const char *path);
 
+/* 只读解包：把 zip 内存缓冲里的一个 OPC 部件解压到调用方缓冲（不落盘）。
+ * out 容量必须 >= usize+1（末尾补 NUL，便于 F5 当作文本扫描）。
+ * 仅支持 STORE/DEFLATE；部件超大、路径不存在、本地头损坏均 fail-closed。 */
+np_ox_status_t np_ox_extract_part_mem(const unsigned char *zip, size_t zip_len,
+                                      const np_ox_doc_t *doc,
+                                      const char *part_path,
+                                      unsigned char *out, size_t cap,
+                                      size_t *out_len);
+
 /* 列出 parent 的直接子节点下标到 out（返回写入数量，最多 cap）。 */
 int np_ox_children(const np_ox_doc_t *d, int parent, int *out, int cap);
 

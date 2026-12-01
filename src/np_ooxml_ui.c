@@ -1,6 +1,7 @@
 /* np_ooxml_ui.c — F2: OOXML 结构树面板 UI. */
 #include "np_ooxml_ui.h"
 #include "np_integrity.h"
+#include "np_f5ooxml.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,9 @@ struct np_ox_ui {
 
     int    sel;                          /* 当前选中节点下标 */
     bool   node_open[NP_OX_MAX_NODES];   /* 每个节点的展开状态（按节点下标） */
+
+    char   f5check[360];                 /* F5 证据回跳校验结果 */
+    bool   f5ok;
 };
 
 static np_ox_ui_t g_oxui;
@@ -175,6 +179,28 @@ np_oxui_action_t np_ox_ui_draw(np_ox_ui_t *u, cui_ctx *ui) {
             if (np_ox_ui_snippet(u, snip, sizeof snip)) {
                 cui_text(ui, snip, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
             }
+
+            /* F2 → F5 端到端回跳：节点路径必须在真实解包部件里定位到同一偏移。 */
+            if (cui_button(ui, "F5 回跳校验", .size = CUI_SIZE_SM)) {
+                np_f5ox_result_t res;
+                if (np_f5ox_verify_file(u->path, d->nodes[u->sel].path,
+                                        u->data_crc, &res)) {
+                    u->f5ok = true;
+                    snprintf(u->f5check, sizeof u->f5check,
+                             "F2→F5 一致 · +%llu · CRC %08X · %s",
+                             (unsigned long long)res.range.start,
+                             res.hash, res.excerpt);
+                } else {
+                    u->f5ok = false;
+                    snprintf(u->f5check, sizeof u->f5check, "校验拒绝：%s%s",
+                             np_f5ox_status_name(res.status),
+                             res.status == NP_F5OX_ERR_CRC ? "（请保存后重试）" : "");
+                }
+                flatten(u->f5check);
+            }
+            if (u->f5check[0])
+                cui_text(ui, u->f5check, .size = 11,
+                         .color = u->f5ok ? CUI_COLOR_SUCCESS : CUI_COLOR_WARNING);
         }
     }
     return act;

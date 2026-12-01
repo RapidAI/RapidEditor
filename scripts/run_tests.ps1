@@ -140,6 +140,7 @@ $tests = @(
     @{ name = "test_layout"; src = "scripts\test_layout.c"; link = @("src\np_layout.c"); runIn = "repo" },
     @{ name = "test_skillsearch"; src = "scripts\test_skillsearch.c"; link = @("src\np_skillsearch.c","src\np_searchprofile.c","src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c"); runIn = "repo" }
     @{ name = "test_f5path"; src = "scripts\test_f5path.c"; link = @("src\np_f5path.c","src\np_citation.c","src\np_integrity.c"); runIn = "repo" }
+    @{ name = "test_f5ooxml"; src = "scripts\test_f5ooxml.c"; link = @("src\np_f5ooxml.c","src\np_ooxml.c","src\np_f5path.c","src\np_citation.c","src\np_integrity.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" }
     @{ name = "test_docconv"; src = "scripts\test_docconv.c"; link = @("src\np_docconv.c"); runIn = "repo" }
 )
 

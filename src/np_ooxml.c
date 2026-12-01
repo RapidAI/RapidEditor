@@ -122,6 +122,45 @@ const np_ox_part_t *np_ox_find_part(const np_ox_doc_t *d, const char *path) {
     return NULL;
 }
 
+/* 只读解包到调用方缓冲：使用 doc 部件表里的 local_off/usize/method，
+ * 从原始 zip 字节里取本地头与压缩数据。不写盘、不 spawn、不信任模型路径。 */
+np_ox_status_t np_ox_extract_part_mem(const unsigned char *zip, size_t zip_len,
+                                      const np_ox_doc_t *doc,
+                                      const char *part_path,
+                                      unsigned char *out, size_t cap,
+                                      size_t *out_len) {
+    if (!zip || !doc || !part_path || !out || !out_len) return NP_OX_ERR_ARG;
+    *out_len = 0;
+    const np_ox_part_t *pt = np_ox_find_part(doc, part_path);
+    if (!pt) return NP_OX_ERR_NOT_OPC;
+    if (pt->usize > NP_OX_MAX_XML || pt->usize + 1 > cap)
+        return NP_OX_ERR_TOO_BIG;
+    uint64_t lo = pt->local_off;
+    if (lo + 30 > zip_len) return NP_OX_ERR_CORRUPT;
+    const unsigned char *lh = zip + (size_t)lo;
+    if (ox_le32(lh) != OX_SIG_LOCAL) return NP_OX_ERR_CORRUPT;
+    unsigned lname = ox_u16(lh + 26), lextra = ox_u16(lh + 28);
+    uint64_t csize = ox_le32(lh + 18);
+    uint64_t dataoff = lo + 30u + lname + lextra;
+    if (dataoff > zip_len || csize > zip_len - dataoff) return NP_OX_ERR_CORRUPT;
+    const unsigned char *data = zip + (size_t)dataoff;
+    size_t need = (size_t)pt->usize;
+
+    if (pt->method == 0) {
+        if (csize < need) return NP_OX_ERR_CORRUPT;
+        if (need) memcpy(out, data, need);
+    } else if (pt->method == 8) {
+        if (csize == 0 && need != 0) return NP_OX_ERR_CORRUPT;
+        if (cui__inflate(data, (size_t)csize, out, need) != need)
+            return NP_OX_ERR_CORRUPT;
+    } else {
+        return NP_OX_ERR_UNSUPPORTED;
+    }
+    out[need] = 0;
+    *out_len = need;
+    return NP_OX_OK;
+}
+
 int np_ox_children(const np_ox_doc_t *d, int parent, int *out, int cap) {
     if (!d || !out || cap <= 0) return 0;
     int n = 0;
