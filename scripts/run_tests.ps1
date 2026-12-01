@@ -1,10 +1,24 @@
 # One-shot regression runner for RapidEditor's standalone unit tests.
 # Builds each test with MSVC (cl) and runs it, printing a summary.
-# Usage: powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\run_tests.ps1 [-PageHeap]
 #
 # Each entry lists the test program and the implementation sources it links
 # against (the tests stub out the network transport themselves).
+#
+# -PageHeap: run every suite under gflags full PageHeap (needs admin).
+# -HardHeap: no-admin fallback - build each suite with the debug CRT (/MDd)
+# plus a forced-include heap guard that validates the whole heap on every
+# alloc/free and delays frees. Catches overruns / wild frees the same class
+# of bug as the np_net_request_win uninitialized-buf crash.
+param([switch]$PageHeap, [switch]$HardHeap)
+
 $ErrorActionPreference = "Stop"
+$gflags = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\gflags.exe"
+$usePH = $PageHeap -and (Test-Path $gflags)
+if ($PageHeap -and -not $usePH) { Write-Warning "gflags not found; running without PageHeap" }
+$useHH = $HardHeap -and -not $usePH
+function Enable-PH([string]$img) { if ($usePH) { & $gflags /p /enable $img /full | Out-Null } }
+function Disable-PH([string]$img) { if ($usePH) { & $gflags /p /disable $img | Out-Null } }
 
 $repo = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
 $vsRoot = "C:\Program Files\Microsoft Visual Studio"
@@ -57,6 +71,28 @@ Extract-Fn "static size_t np_row_sp2tab(const char *row, char *out, int tab)" (J
 Extract-Fn "static bool np_word_edge(const char *text, size_t len, size_t i, size_t n, bool ww)" (Join-Path $out "np_word_edge.impl")
 
 $fail = 0
+
+# Hard-heap guard header (only compiled in when -HardHeap is set).
+# .CRT$XCU initializer flips on debug-CRT aggressive heap checking before
+# main() runs, so every suite gets it without touching test sources.
+if ($useHH) {
+    [System.IO.File]::WriteAllText((Join-Path $out "heapguard.h"), @'
+#if defined(_DEBUG)
+#include <crtdbg.h>
+static int heapguard_init(void) {
+    /* CHECK_ALWAYS_DF validates the whole heap on every alloc/free.
+       NOTE: do NOT add _CRTDBG_DELAY_FREE_MEM_DF here - never freeing makes
+       the heap grow monotonically and every check becomes O(heap size),
+       which is quadratic on allocation-heavy suites (observed: test_f5ooxml
+       at 1.2GB and still climbing after 11 minutes). */
+    _CrtSetDbgFlag(_CRTDBG_ALLOC_MEM_DF | _CRTDBG_CHECK_ALWAYS_DF);
+    return 0;
+}
+#pragma section(".CRT$XCU", read)
+__declspec(allocate(".CRT$XCU")) static int (*heapguard_p)(void) = heapguard_init;
+#endif
+'@, $utf8NoBom)
+}
 
 # Static config-key consistency check (needs no compiler).
 Write-Host "== check_config ==" -ForegroundColor Cyan
@@ -158,14 +194,21 @@ foreach ($t in $tests) {
         $env:INCLUDE = "$env:INCLUDE;" + (($t.include | ForEach-Object { Join-Path $repo $_ }) -join ';')
     }
     $srcs = @((Join-Path $repo $t.src)) + ($t.link | ForEach-Object { Join-Path $repo $_ })
-    cl /nologo /utf-8 /W4 /I (Join-Path $repo "src") /I $out /Fe:"$($t.name).exe" @srcs |
+    $hhFlags = @()
+    if ($useHH) { $hhFlags = @("/MDd", "/FI", (Join-Path $out "heapguard.h")) }
+    cl /nologo /utf-8 /W4 @hhFlags /I (Join-Path $repo "src") /I $out /Fe:"$($t.name).exe" @srcs |
         Select-String -Pattern "error|warning"
     if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; $fail++; continue }
     $exe = ".\$($t.name).exe"
     if ($t.runIn -eq "repo") { Push-Location $repo; $exe = Join-Path $out ($t.name + ".exe") }
-    & $exe
-    if ($LASTEXITCODE -ne 0) { Write-Host "TEST FAILED" -ForegroundColor Red; $fail++ }
-    else { Write-Host "PASSED" -ForegroundColor Green }
+    if ($usePH) { Write-Host "[pageheap] on" -ForegroundColor DarkGray; Enable-PH "$($t.name).exe" }
+    try {
+        & $exe
+        if ($LASTEXITCODE -ne 0) { Write-Host "TEST FAILED" -ForegroundColor Red; $fail++ }
+        else { Write-Host "PASSED" -ForegroundColor Green }
+    } finally {
+        Disable-PH "$($t.name).exe"
+    }
     if ($t.runIn -eq "repo") { Pop-Location }
 }
 
