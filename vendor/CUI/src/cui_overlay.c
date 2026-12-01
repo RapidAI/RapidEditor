@@ -129,7 +129,10 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
     if (width > 0) n->w = CUI_PX(width);
     else if (anchor && cui__has_prev_rect(ui, anchor)) n->min_w = cui__prev_rect(ui, anchor).w;
     n->min_w = CUI_MAX(n->min_w, menu ? 180.0f : 0.0f);
-    n->max_h = 420;
+    /* Menu bodies wrap in a scroll view below; the root must not clamp first or
+     * the scroll view never sees the overflow. The viewport clamp in
+     * cui__layout_float still bounds the panel on short windows. */
+    n->max_h = menu ? 1e9f : 420;
     n->opacity = t;
     n->scale = CUI__ENTER_SCALE + (1.0f - CUI__ENTER_SCALE) * t;
     bool up = placement >= CUI_PLACE_TOP_START && placement <= CUI_PLACE_TOP_END;
@@ -151,6 +154,19 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
             if (cui_key_pressed(ui, CUI_KEY_DOWN)) { nav->highlight = (nav->highlight + 1) % nav->prev_item_count; nav->keyboard = true; }
             if (cui_key_pressed(ui, CUI_KEY_UP)) { nav->highlight = nav->highlight <= 0 ? nav->prev_item_count - 1 : nav->highlight - 1; nav->keyboard = true; }
         }
+        /* A menu body taller than the cap must scroll inside the panel instead
+         * of painting its last items past it (ten items in a nine-item box).
+         * GROW height lets the scroll view absorb the panel's viewport clamp:
+         * a FIT box would itself overflow on short windows. Reopened menus
+         * start at the top. */
+        cui_scroll_state *ss = cui_state(ui, id ^ CUI__MENU_SCROLL_XOR, sizeof *ss);
+        if (p->open && p->opened_frame == ui->frame) { ss->y = ss->ty = 0; }
+        cui_box sb;
+        memset(&sb, 0, sizeof sb);
+        sb.height = CUI_FILL;
+        sb.max_height = 400;
+        cui__scroll_begin_ex(ui, id ^ CUI__MENU_SCROLL_XOR, &sb, false);
+        b->scrolled = true;
     }
     return true;
 }
@@ -158,6 +174,7 @@ bool cui__popup_begin(cui_ctx *ui, cui_id id, cui_id anchor, int placement, floa
 void cui__popup_end(cui_ctx *ui) {
     if (ui->pb_depth <= 0) return;
     cui__popup_build *b = &ui->pb_stack[--ui->pb_depth];
+    if (b->scrolled) cui__scroll_end_ex(ui);
     cui_pop_id(ui);
     if (b->disabled_pushed) cui_pop_disabled(ui);
     cui__float_end(ui);
@@ -249,6 +266,19 @@ bool cui_menu_item_ex(cui_ctx *ui, const char *label, const cui_menu_item_opts *
     cui_pop_disabled(ui);
     if (r.hovered && nav && (ui->mx != ui->pmx || ui->my != ui->pmy || !nav->keyboard)) { nav->highlight = index; nav->keyboard = false; }
     bool hl = nav && nav->highlight == index && !disabled;
+    if (hl && nav->keyboard && b) {
+        /* keyboard highlight below or above the scroll view's window pulls it into view */
+        cui_scroll_state *ss = cui_state(ui, b->id ^ CUI__MENU_SCROLL_XOR, sizeof *ss);
+        cui_rect ir = cui__prev_rect(ui, id);
+        cui_rect pr = cui__prev_rect(ui, b->id ^ CUI__MENU_SCROLL_XOR);
+        if (ir.h > 0 && pr.h > 0 && ss->view_h > 0 && ss->content_h > ss->view_h) {
+            float rel = (ir.y - pr.y) + ss->y;   /* item top in content coordinates */
+            float max_y = CUI_MAX(0.0f, ss->content_h - ss->view_h);
+            if (rel < 0) ss->ty = cui__clampf(ss->y + rel, 0, max_y);
+            else if (rel + ir.h > ss->view_h)
+                ss->ty = cui__clampf(ss->y + (rel + ir.h - ss->view_h), 0, max_y);
+        }
+    }
     cui__item_state *st = cui_state(ui, id, sizeof *st);
     cui__tween(ui, &st->hover, hl ? 1.0f : 0.0f, CUI__T_HIGHLIGHT);
     int i = cui__node_new(ui, id);

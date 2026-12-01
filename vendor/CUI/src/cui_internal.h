@@ -478,6 +478,9 @@ typedef struct cui_toast_item {
 } cui_toast_item;
 
 /* Scope stacks used while building one frame (kept per context). */
+/* Menu bodies are wrapped in a scroll view keyed by pid ^ CUI__MENU_SCROLL_XOR
+ * (cui__popup_begin); keyboard highlight scrolls it into view (cui_menu_item_ex). */
+#define CUI__MENU_SCROLL_XOR 0x5C011u
 typedef struct cui__popup_build { cui_id id; bool disabled_pushed; bool menu; bool scrolled; int item_index; } cui__popup_build;
 typedef struct cui__modal_build { cui_id id; bool disabled_pushed; } cui__modal_build;
 typedef struct cui__vlist_build { int count; float row_h; int first; } cui__vlist_build;
