@@ -146,6 +146,12 @@ static void set_tpl(np_dcv_backend_t *b, int idx, const char *s)
     snprintf(b->argv_tpl[idx], NP_DCV_ARG_CAP, "%s", s);
 }
 
+static void set_alias(np_dcv_backend_t *b, np_dcv_fmt_t f, const char *s)
+{
+    if (f >= 0 && f < NP_DCV_FMT_COUNT)
+        snprintf(b->fmt_alias[f], NP_DCV_FMT_ALIAS_CAP, "%s", s);
+}
+
 void np_dcv_registry_init(np_dcv_registry_t *r)
 {
     np_dcv_backend_t p, l;
@@ -153,13 +159,21 @@ void np_dcv_registry_init(np_dcv_registry_t *r)
     if (!r) return;
     memset(r, 0, sizeof(np_dcv_registry_t));
 
-    /* pandoc: text/markdown centric, pdf via bundled LaTeX backend. */
+    /* pandoc: text/markdown centric, pdf via bundled LaTeX backend.
+     * Format vocabulary: pandoc 3.x has no "md" reader/writer name (it is
+     * "markdown") and writes plain text as "plain" (not "txt"); it has no
+     * "txt" reader at all, so TXT is not in the input mask. */
     memset(&p, 0, sizeof p);
     snprintf(p.name, sizeof p.name, "%s", "pandoc");
     p.in_mask  = np_dcv_fmt_bit(NP_DCV_FMT_MD)  | np_dcv_fmt_bit(NP_DCV_FMT_HTML) |
                  np_dcv_fmt_bit(NP_DCV_FMT_DOCX)| np_dcv_fmt_bit(NP_DCV_FMT_ODT)  |
-                 np_dcv_fmt_bit(NP_DCV_FMT_TXT) | np_dcv_fmt_bit(NP_DCV_FMT_EPUB);
-    p.out_mask = p.in_mask | np_dcv_fmt_bit(NP_DCV_FMT_PDF);
+                 np_dcv_fmt_bit(NP_DCV_FMT_EPUB);
+    p.out_mask = np_dcv_fmt_bit(NP_DCV_FMT_MD)  | np_dcv_fmt_bit(NP_DCV_FMT_HTML) |
+                 np_dcv_fmt_bit(NP_DCV_FMT_DOCX)| np_dcv_fmt_bit(NP_DCV_FMT_ODT)  |
+                 np_dcv_fmt_bit(NP_DCV_FMT_TXT) | np_dcv_fmt_bit(NP_DCV_FMT_EPUB)|
+                 np_dcv_fmt_bit(NP_DCV_FMT_PDF);
+    set_alias(&p, NP_DCV_FMT_MD,  "markdown");
+    set_alias(&p, NP_DCV_FMT_TXT, "plain");
     set_tpl(&p, 0, "{exe}");
     set_tpl(&p, 1, "--from={in_fmt}");
     set_tpl(&p, 2, "--to={out_fmt}");
@@ -244,6 +258,16 @@ static void parent_dir(const char *path, char *out, size_t cap)
         out[0] = '\0';
 }
 
+/* {in_fmt}/{out_fmt} expansion name: per-backend alias first (built-in
+ * override for tools whose format vocabulary differs from our canonical
+ * short names), then np_dcv_fmt_name(). */
+static const char *fmt_disp(const np_dcv_backend_t *b, np_dcv_fmt_t f)
+{
+    if (b && f >= 0 && f < NP_DCV_FMT_COUNT && b->fmt_alias[f][0])
+        return b->fmt_alias[f];
+    return np_dcv_fmt_name(f);
+}
+
 /* Expand {exe}/{in}/{out}/{in_fmt}/{out_fmt}/{outdir} placeholders anywhere
  * inside one built-in token (e.g. "--from={in_fmt}").  Unknown placeholders
  * are left verbatim.  Returns false on truncation. */
@@ -264,8 +288,8 @@ static bool expand_token(const char *tok, const np_dcv_backend_t *b,
                 if (n == 5 && !memcmp(p, "{exe}", 5))         val = b->exe;
                 else if (n == 4 && !memcmp(p, "{in}", 4))     val = src;
                 else if (n == 5 && !memcmp(p, "{out}", 5))    val = dst;
-                else if (n == 8 && !memcmp(p, "{in_fmt}", 8)) val = np_dcv_fmt_name(from);
-                else if (n == 9 && !memcmp(p, "{out_fmt}", 9)) val = np_dcv_fmt_name(to);
+                else if (n == 8 && !memcmp(p, "{in_fmt}", 8)) val = fmt_disp(b, from);
+                else if (n == 9 && !memcmp(p, "{out_fmt}", 9)) val = fmt_disp(b, to);
                 else if (n == 8 && !memcmp(p, "{outdir}", 8)) val = dir;
             }
             if (val) {

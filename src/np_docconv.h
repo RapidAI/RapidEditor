@@ -44,6 +44,7 @@ extern "C" {
 #define NP_DCV_OUT_CAP       2048
 #define NP_DCV_BACKENDS_MAX  8
 #define NP_DCV_SAVE_CAP      6144
+#define NP_DCV_FMT_ALIAS_CAP 16
 
 typedef enum {
     NP_DCV_OK = 0,          /* plan/run succeeded                            */
@@ -72,13 +73,17 @@ typedef enum {
 
 /* Backend descriptor.  argv_tpl holds built-in tokens only; config load
  * never touches it.  {in}/{out}/{outdir}/{in_fmt}/{out_fmt} are expanded
- * at plan time.  exe replaces token 0. */
+ * at plan time.  exe replaces token 0.  fmt_alias is a built-in per-backend
+ * display-name override for {in_fmt}/{out_fmt} expansion (e.g. pandoc wants
+ * "markdown"/"plain", not "md"/"txt"); config load never touches it either.
+ * Empty alias entries fall back to np_dcv_fmt_name(). */
 typedef struct {
     char     name[NP_DCV_NAME_CAP];
     char     exe[NP_DCV_PATH_CAP];
     char     version[NP_DCV_VER_CAP];
     uint32_t in_mask, out_mask;
     char     argv_tpl[NP_DCV_ARGV_MAX][NP_DCV_ARG_CAP];
+    char     fmt_alias[NP_DCV_FMT_COUNT][NP_DCV_FMT_ALIAS_CAP];
     int      argc;
     bool     enabled;
     char     note[NP_DCV_NOTE_CAP];

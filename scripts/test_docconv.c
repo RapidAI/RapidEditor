@@ -202,7 +202,7 @@ static void t_plan_argv(void)
     CHECK(strcmp(job.dst, "out/notes.docx") == 0);
     CHECK(job.argc == 5);
     CHECK(strcmp(job.argv[0], "C:/Program Files/pandoc.exe") == 0); /* spaces preserved */
-    CHECK(strcmp(job.argv[1], "--from=md") == 0);
+    CHECK(strcmp(job.argv[1], "--from=markdown") == 0);   /* pandoc alias, not "md" */
     CHECK(strcmp(job.argv[2], "--to=docx") == 0);
     CHECK(strcmp(job.argv[3], "notes.md") == 0);
     CHECK(strcmp(job.argv[4], "--output=out/notes.docx") == 0);
@@ -211,6 +211,18 @@ static void t_plan_argv(void)
     CHECK(strstr(job.provenance, "pandoc.exe") != NULL);
     CHECK(np_dcv_job_render(&job, render, sizeof render));
     CHECK(strstr(render, "notes.md") != NULL && strstr(render, "docx") != NULL);
+
+    /* pandoc 3.x format vocabulary: txt output expands to "plain" (built-in
+     * alias), txt input is unsupported (no "txt" reader in pandoc). */
+    st = np_dcv_plan(&r, "notes.md", NP_DCV_FMT_TXT, "out/notes.txt",
+                    "pandoc", &job, note, sizeof note);
+    CHECK(st == NP_DCV_OK);
+    CHECK(strcmp(job.argv[2], "--to=plain") == 0);
+    st = np_dcv_plan(&r, "notes.txt", NP_DCV_FMT_DOCX, "out/notes.docx",
+                    "pandoc", &job, note, sizeof note);
+    CHECK(st == NP_DCV_UNSUPPORTED);
+    /* canonical short names unchanged: UI label and job render keep "md" */
+    CHECK(strcmp(np_dcv_fmt_name(NP_DCV_FMT_MD), "md") == 0);
 
     /* render fails on tiny buffer, leaves output untouched */
     render[0] = 'Z'; render[1] = '\0';
