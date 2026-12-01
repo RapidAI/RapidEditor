@@ -64,6 +64,8 @@ static void test_word_table(void) {
         CHECK(r.node_type == NP_OX_NODE_TABLE);
         CHECK(strstr(r.path, "w:tbl[0]") != NULL);
         CHECK(r.f2_offset == r.range.start);
+        CHECK(r.anchor_offset == r.f2_offset);
+        CHECK(strcmp(r.anchor_part, "word/document.xml") == 0);
         CHECK(r.range.end > r.range.start);
         CHECK(r.range.line >= 1 && r.range.line <= 10); /* 样本 XML 含换行 */
         CHECK(r.range.col >= 1);
@@ -216,10 +218,115 @@ static void test_fail_closed(void) {
     CHECK(!np_f5ox_verify_mem((const unsigned char *)"x", 1, good, NULL));
 }
 
+static void test_sheet_cells(void) {
+    const char *file = "tests/golden/golden_cells.xlsx";
+    np_f5ox_result_t r, r2;
+    np_ox_doc_t d;
+    uint64_t sheet_anchor = 0;
+    unsigned char *zip = (unsigned char *)malloc((size_t)NP_OX_MAX_ZIP);
+    size_t n = 0;
+
+    CHECK(np_ox_parse_file(file, &d) == NP_OX_OK);
+    for (int i = 0; i < d.nnodes; i++)
+        if (d.nodes[i].type == NP_OX_NODE_SHEET) {
+            sheet_anchor = d.nodes[i].part_offset;
+            break;
+        }
+    CHECK(sheet_anchor > 0);
+
+    /* Sheet1!B3 → workbook rels → xl/worksheets/sheet1.xml 里的真实 <c>。 */
+    memset(&r, 0x5A, sizeof r);
+    CHECK(np_f5ox_verify_file(file, "Sheet1!B3", 0, &r));
+    CHECK(r.status == NP_F5OX_OK);
+    CHECK(strcmp(r.part, "xl/worksheets/sheet1.xml") == 0);
+    CHECK(strcmp(r.anchor_part, "xl/workbook.xml") == 0);
+    CHECK(r.anchor_offset == sheet_anchor);
+    CHECK(r.node_type == NP_OX_NODE_SHEET);
+    CHECK(strcmp(r.label, "B3") == 0);
+    CHECK(strcmp(r.path, "Sheet1!B3") == 0);
+    CHECK(strstr(r.excerpt, "<c r=\"B3\"") != NULL);
+    CHECK(strstr(r.excerpt, "<v>42</v>") != NULL);
+    CHECK(r.hash != 0);
+    CHECK(r.range.end > r.range.start);
+    CHECK(r.range.line >= 1 && r.range.col >= 1);
+    CHECK(r.citation.kind == NP_CITE_STRUCT);
+    CHECK(strcmp(r.citation.file, "golden_cells.xlsx") == 0);
+    CHECK(strcmp(r.citation.path, "Sheet1!B3") == 0);
+    CHECK(r.citation.start == r.range.start);
+    CHECK(r.citation.end == r.range.end);
+    CHECK(r.citation.excerpt_hash == r.hash);
+
+    /* 内联字符串与公式单元格。 */
+    CHECK(np_f5ox_verify_file(file, "Sheet1!A1", 0, &r2));
+    CHECK(r2.status == NP_F5OX_OK);
+    CHECK(strcmp(r2.label, "A1") == 0);
+    CHECK(strstr(r2.excerpt, "<t>Alpha</t>") != NULL);
+    CHECK(np_f5ox_verify_file(file, "1.3.3", 0, &r2));
+    CHECK(r2.status == NP_F5OX_OK);
+    CHECK(strcmp(r2.label, "C3") == 0);
+    CHECK(strcmp(r2.path, "3.3.3") == 0 || strcmp(r2.path, "1.3.3") == 0);
+    CHECK(strstr(r2.excerpt, "<f>B3*2</f>") != NULL);
+
+    /* table.col.row 的第一段即工作表序号；与 sheet 名写法应一致。 */
+    memset(&r2, 0, sizeof r2);
+    CHECK(np_f5ox_verify_file(file, "2.2.2", 0, &r2));
+    CHECK(r2.status == NP_F5OX_OK);
+    CHECK(strcmp(r2.part, "xl/worksheets/sheet2.xml") == 0);
+    CHECK(strcmp(r2.label, "B2") == 0);
+    {
+        np_f5ox_result_t rs;
+        CHECK(np_f5ox_verify_file(file, "Data!B2", 0, &rs));
+        CHECK(rs.status == NP_F5OX_OK);
+        CHECK(rs.hash == r2.hash);
+        CHECK(rs.range.start == r2.range.start);
+    }
+
+    /* CRC 门禁对 sheet 语法同样生效。 */
+    CHECK(tf_read(file, zip, (size_t)NP_OX_MAX_ZIP, &n));
+    CHECK(n > 0);
+    {
+        uint32_t crc = np_crc32(zip, n);
+        memset(&r2, 0x5A, sizeof r2);
+        CHECK(!np_f5ox_verify_file(file, "Sheet1!B3", crc ^ 1u, &r2));
+        CHECK(r2.status == NP_F5OX_ERR_CRC);
+        CHECK(r2.excerpt[0] == 0 && r2.hash == 0);
+    }
+    /* 内存入口。 */
+    memset(&r2, 0, sizeof r2);
+    CHECK(np_f5ox_verify_mem(zip, n, "Sheet1!B3", &r2));
+    CHECK(r2.status == NP_F5OX_OK);
+    CHECK(strcmp(r2.citation.file, "memory.ooxml") == 0);
+    free(zip);
+
+    /* 工作表/单元格不存在、表序号越界。 */
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file(file, "NoSuch!A1", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_NO_SHEET);
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file(file, "Sheet1!Z9", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_NO_CELL);
+    CHECK(r2.excerpt[0] == 0 && r2.hash == 0);
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file(file, "9.1.1", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_NO_SHEET);
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file(file, "Sheet1!A0", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_ARG);
+
+    /* 旧版 golden.xlsx 没有 rels/工作表；Word 包也拒绝 sheet 语法。 */
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file("tests/golden/golden.xlsx", "Sheet1!B3", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_NO_PART);
+    memset(&r2, 0x5A, sizeof r2);
+    CHECK(!np_f5ox_verify_file("tests/golden/golden.docx", "Sheet1!B3", 0, &r2));
+    CHECK(r2.status == NP_F5OX_ERR_NO_SHEET);
+}
+
 static void test_status_names(void) {
     static const np_f5ox_status_t all[] = {
         NP_F5OX_OK, NP_F5OX_ERR_ARG, NP_F5OX_ERR_OPEN, NP_F5OX_ERR_TOO_BIG,
         NP_F5OX_ERR_CRC, NP_F5OX_ERR_PARSE, NP_F5OX_ERR_NO_NODE,
+        NP_F5OX_ERR_NO_SHEET, NP_F5OX_ERR_NO_CELL, NP_F5OX_ERR_ANCHOR,
         NP_F5OX_ERR_NO_PART, NP_F5OX_ERR_EXTRACT, NP_F5OX_ERR_LOCATE,
         NP_F5OX_ERR_DRIFT, NP_F5OX_ERR_READBACK, NP_F5OX_ERR_CITE
     };
@@ -235,6 +342,7 @@ int main(void) {
     test_word_table();
     test_word_nodes();
     test_excel_sheet();
+    test_sheet_cells();
     test_crc_and_mem();
     test_fail_closed();
     test_status_names();

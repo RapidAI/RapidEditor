@@ -16,6 +16,7 @@ struct np_ox_ui {
     int    sel;                          /* 当前选中节点下标 */
     bool   node_open[NP_OX_MAX_NODES];   /* 每个节点的展开状态（按节点下标） */
 
+    char   f5path[NP_F5_PATH_CAP];      /* 可编辑 F5 路径：XML / sheet!cell / table.col.row */
     char   f5check[360];                 /* F5 证据回跳校验结果 */
     bool   f5ok;
 };
@@ -107,7 +108,12 @@ static void draw_node(np_ox_ui_t *u, cui_ctx *ui, int idx, int depth) {
     if (!has_children) to.leaf = true;
 
     bool expanded = cui_tree_begin(ui, label, &u->node_open[idx], &to);
-    if (cui_tree_clicked(ui)) u->sel = idx;
+    if (cui_tree_clicked(ui)) {
+        u->sel = idx;
+        /* 默认填入 F2 的结构路径；xlsx 里可改成 Sheet1!B3 或 1.2.3。 */
+        snprintf(u->f5path, sizeof u->f5path, "%s", nd->path);
+        u->f5check[0] = 0;
+    }
 
     if (expanded && has_children) {
         for (int j = 0; j < u->doc.nnodes; j++)
@@ -180,23 +186,31 @@ np_oxui_action_t np_ox_ui_draw(np_ox_ui_t *u, cui_ctx *ui) {
                 cui_text(ui, snip, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
             }
 
-            /* F2 → F5 端到端回跳：节点路径必须在真实解包部件里定位到同一偏移。 */
-            if (cui_button(ui, "F5 回跳校验", .size = CUI_SIZE_SM)) {
-                np_f5ox_result_t res;
-                if (np_f5ox_verify_file(u->path, d->nodes[u->sel].path,
-                                        u->data_crc, &res)) {
-                    u->f5ok = true;
-                    snprintf(u->f5check, sizeof u->f5check,
-                             "F2→F5 一致 · +%llu · CRC %08X · %s",
-                             (unsigned long long)res.range.start,
-                             res.hash, res.excerpt);
-                } else {
-                    u->f5ok = false;
-                    snprintf(u->f5check, sizeof u->f5check, "校验拒绝：%s%s",
-                             np_f5ox_status_name(res.status),
-                             res.status == NP_F5OX_ERR_CRC ? "（请保存后重试）" : "");
+            /* F2 → F5 端到端回跳。XML 路径直接来自节点；xlsx 可改成
+             * Sheet1!B3 或 1.2.3，走 workbook→rels→工作表 XML 定位。 */
+            cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
+                cui_input(ui, "ooxml-f5-path", u->f5path, sizeof u->f5path,
+                          .placeholder = "F5 路径，如 Sheet1!B3",
+                          .size = CUI_SIZE_SM, .width = CUI_FILL,
+                          .clearable = true);
+                if (cui_button(ui, "校验", .size = CUI_SIZE_SM)) {
+                    np_f5ox_result_t res;
+                    const char *syntax = u->f5path[0] ? u->f5path
+                                                      : d->nodes[u->sel].path;
+                    if (np_f5ox_verify_file(u->path, syntax, u->data_crc, &res)) {
+                        u->f5ok = true;
+                        snprintf(u->f5check, sizeof u->f5check,
+                                 "F2→F5 一致 · %s · +%llu · CRC %08X · %s",
+                                 res.part, (unsigned long long)res.range.start,
+                                 res.hash, res.excerpt);
+                    } else {
+                        u->f5ok = false;
+                        snprintf(u->f5check, sizeof u->f5check, "校验拒绝：%s%s",
+                                 np_f5ox_status_name(res.status),
+                                 res.status == NP_F5OX_ERR_CRC ? "（请保存后重试）" : "");
+                    }
+                    flatten(u->f5check);
                 }
-                flatten(u->f5check);
             }
             if (u->f5check[0])
                 cui_text(ui, u->f5check, .size = 11,

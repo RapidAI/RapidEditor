@@ -6,10 +6,11 @@
  *
  * F2 (np_ooxml) 从 OPC 包得到结构节点与 /part#/tag[i] 路径、part_offset；
  * F5 (np_f5path) 能在调用方提供的文本里把同一路径解析成字节区间并回读。
- * 本模块把两者接起来：解包后的 XML 部件只进入内存缓冲，不写盘；
- * 先用 F2 节点路径做白名单（必须命中真实解析出的节点），再由 F5 定位，
- * 且 F5 区间起点必须与 F2 part_offset 一致，最后绑定 B5 Citation 并回读
- * CRC32。任何一步不一致都 fail-closed，不返回半截结果。
+ * 本模块把两者接起来：解包后的 XML 部件只进入内存缓冲，不写盘。
+ * XML 路径：先用 F2 节点路径做白名单，F5 区间起点必须与 F2 part_offset 一致。
+ * sheet!cell / table.col.row：先用 workbook.xml 的 sheet 节点做 F2 锚点，
+ * 再由 rels 找到工作表 XML，定位真实 <c r="..."> 元素的字节区间。
+ * 最后绑定 B5 Citation 并本地回读 CRC32；任何一步不一致都 fail-closed。
  *
  * 纯 C99、UI-free、无网络、无 spawn。
  */
@@ -31,7 +32,10 @@ typedef enum {
     NP_F5OX_ERR_TOO_BIG,
     NP_F5OX_ERR_CRC,        /* 调用方给的期望 CRC 与磁盘文件不一致 */
     NP_F5OX_ERR_PARSE,
-    NP_F5OX_ERR_NO_NODE,    /* 路径未命中 F2 真实节点 */
+    NP_F5OX_ERR_NO_NODE,    /* XML 路径未命中 F2 真实节点 */
+    NP_F5OX_ERR_NO_SHEET,   /* 工作表名/序号不存在 */
+    NP_F5OX_ERR_NO_CELL,    /* 工作表 XML 里找不到该单元格 */
+    NP_F5OX_ERR_ANCHOR,     /* workbook sheet 节点与 F2 结构树冲突 */
     NP_F5OX_ERR_NO_PART,
     NP_F5OX_ERR_EXTRACT,
     NP_F5OX_ERR_LOCATE,
@@ -48,8 +52,13 @@ typedef struct {
     char              path[NP_F5_PATH_CAP];       /* F5 规范化结构路径 */
     char              label[NP_OX_MAX_LABEL];     /* F2 节点标签 */
     np_ox_node_type_t node_type;
-    uint64_t          f2_offset;                  /* F2 报告的部件内偏移 */
-    np_f5_range_t     range;                      /* F5 定位的 [start,end) */
+    /* XML 路径：f2_offset = 命中节点在 part 内的偏移，且 == range.start。
+     * sheet/table 路径：part 是工作表 XML，f2_offset 是 workbook.xml 里
+     * 对应 <sheet> 节点的偏移（F2 锚点），range.start 是工作表内 <c> 偏移。 */
+    char              anchor_part[NP_OX_MAX_PATH];
+    uint64_t          f2_offset;
+    uint64_t          anchor_offset;
+    np_f5_range_t     range;                      /* 定位的 [start,end) */
     char              excerpt[NP_F5_EXCERPT_CAP]; /* 本地回读片段 */
     uint32_t          hash;                       /* 回读片段 CRC32 */
     np_citation_t     citation;                   /* 已绑定范围+哈希的 B5 引用 */
