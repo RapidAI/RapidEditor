@@ -94,6 +94,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_skillsearch.c
                # F5 格式路径语法与证据回跳（三种语法→字节区间→B5 Citation→本地回读）
                src/np_f5path.c
+               # 文档转换桥接（pandoc/LibreOffice headless 可选，argv 化注入式进程，降级到内置解析）
+               src/np_docconv.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c

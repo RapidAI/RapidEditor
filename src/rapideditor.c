@@ -84,6 +84,7 @@
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
 #include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
+#include "np_docconv.h"       /* 文档转换桥接（pandoc/LO headless，可选，注入式进程） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -990,6 +991,17 @@ typedef struct notepad {
     char x3_audit_text[NP_X3_AUDIT_CAP];
     char x3_dir[NP_PATH_CAP];            /* 本地已解压包目录 */
     np_skill_store_t *x3_store;
+    /* 文档转换桥接（可选；默认禁用，仅本地进程，不上传内容） */
+    bool dlg_docconv;
+    np_dcv_registry_t dc_reg;             /* ~14KB：后端注册表 */
+    char dc_src[NP_DCV_PATH_CAP];
+    char dc_dst[NP_DCV_PATH_CAP];
+    int  dc_fmt;                         /* np_dcv_fmt_t 目标格式 */
+    int  dc_backend;                     /* -1 = 自动 */
+    np_dcv_job_t dc_job;                  /* ~7KB：规划结果 */
+    np_dcv_result_t dc_res;               /* ~4KB：执行结果 */
+    char dc_preview[2048];
+    char dc_result_text[4096];
     /* X11: 搜索正文防注入预览（不可信输入，清洗后展示） */
     char x11_preview[2048];
     bool x11_preview_done;
@@ -3868,6 +3880,7 @@ static void np_smart_paste_dialog(cui_ctx *ui, notepad *a) {
 
 static void np_searchprof_dialog(notepad *a, cui_ctx *ui); /* X9: 定义在 np_config_path 之后 */
 static void np_x3search_dialog(notepad *a, cui_ctx *ui);   /* X3: 定义在 np_config_path 之后 */
+static void np_docconv_dialog(notepad *a, cui_ctx *ui);    /* 文档转换桥接：定义在 np_config_path 之后 */
 static void np_mcp_dialog(notepad *a, cui_ctx *ui);        /* X6: 定义在 np_config_path 之后 */
 static void np_kb_dialog(notepad *a, cui_ctx *ui);         /* X10: 定义在 np_mcp_dialog 之后 */
 static void np_ti_dialog(notepad *a, cui_ctx *ui);         /* T3/T4: 定义在 np_kb_dialog 之后 */
@@ -5193,6 +5206,7 @@ static void np_dialogs(notepad *a, cui_ctx *ui) {
 
     np_searchprof_dialog(a, ui);   /* X9: 知识搜索源配置（只召回，不写） */
     np_x3search_dialog(a, ui);     /* X3: Skill/MCP 搜索源路由 + 验包安装 */
+    np_docconv_dialog(a, ui);      /* 文档转换桥接（pandoc/LO 本地进程，可选） */
     np_mcp_dialog(a, ui);          /* X6: MCP 工具服务器管理（发现/健康/不可信输出） */
     np_kb_dialog(a, ui);           /* X10: 知识索引与 Context Pack */
     np_featcard_dialog(a, ui);     /* F4: 特征卡（只读抽取，证据可回跳） */
@@ -8062,6 +8076,160 @@ static const char *np_mcp_ui_resolve(const char *auth_ref, void *user) {
         return getenv(auth_ref + 4);
     return NULL;
 }
+/* 文档转换桥接 UI 适配：把 argv 向量安全拼为本地命令字符串并经 _popen
+ * 执行。core 已拒绝所有 shell 元字符且 argv 模板内置，这里仍对每个 token
+ * 加双引号并转义内部引号；只传本地路径，不上传任何文档内容。失败一律
+ * fail-closed（返回 false），由 core 保留内置 XML/ZIP 降级路径。 */
+static bool np_dcv_ui_run(const char *const *argv, int argc, char *out,
+                         size_t cap, int *exit_code, void *user)
+{
+    char cmd[8192];
+    size_t used = 0;
+    int i, j;
+    (void)user;
+    if (!argv || argc <= 0 || !out || !cap) return false;
+    out[0] = '\0';
+    for (i = 0; i < argc && i < NP_DCV_ARGV_MAX; i++) {
+        int n;
+        if (i) { if (used + 1 >= sizeof cmd) return false; cmd[used++] = ' '; }
+        if (used + 1 >= sizeof cmd) return false;
+        cmd[used++] = '"';
+        for (j = 0; argv[i][j] && used + 2 < sizeof cmd; j++) {
+            if (argv[i][j] == '"') cmd[used++] = '\\';
+            cmd[used++] = argv[i][j];
+        }
+        if (used + 2 >= sizeof cmd) return false;
+        cmd[used++] = '"';
+        cmd[used] = '\0';
+        n = 0; (void)n;
+    }
+    if (used >= sizeof cmd) return false;
+    cmd[used] = '\0';
+    {
+#ifdef _WIN32
+        FILE *p = _popen(cmd, "r");
+#else
+        FILE *p = popen(cmd, "r");
+#endif
+        size_t n = 0;
+        char line[512];
+        if (!p) { if (exit_code) *exit_code = -1; return false; }
+        while (fgets(line, sizeof line, p) && n + 1 < cap) {
+            size_t l = strlen(line);
+            if (n + l >= cap) l = cap - n - 1;
+            memcpy(out + n, line, l);
+            n += l;
+        }
+        out[n] = '\0';
+#ifdef _WIN32
+        int ec = _pclose(p);
+#else
+        int ec = pclose(p);
+#endif
+        if (exit_code) *exit_code = ec;
+        return ec == 0;
+    }
+}
+
+static void np_docconv_dialog(notepad *a, cui_ctx *ui) {
+    if (!a->dlg_docconv) return;
+    cui_dialog(ui, "文档转换桥接（本地进程 · 可选）", &a->dlg_docconv,
+               .description = "按需、可选：为 pandoc / LibreOffice 配置本机可执行路径后，"
+                              "按 argv 向量调用本地进程转换，只传本地文件路径、不上传内容。"
+                              "未配置或未启用时自动降级为内置 XML/ZIP 解析（F2/F5）。"
+                              "所有结果为候选·待确认，源文件不会被覆盖。",
+               .width = 860) {
+        const char *fmt_items[NP_DCV_FMT_COUNT];
+        const char *be_items[NP_DCV_BACKENDS_MAX + 1];
+        int nbe = 0, i;
+        for (i = 0; i < NP_DCV_FMT_COUNT; i++) fmt_items[i] = np_dcv_fmt_name((np_dcv_fmt_t)i);
+        be_items[nbe++] = "自动选择";
+        for (i = 0; i < a->dc_reg.n && i < NP_DCV_BACKENDS_MAX; i++)
+            be_items[nbe++] = a->dc_reg.items[i].name;
+
+        cui_text(ui, "后端配置（exe 路径为本机绝对路径；空白名单不联网；默认禁用）",
+                 .size = 13, .font = CUI_FONT_MEDIUM);
+        for (i = 0; i < a->dc_reg.n && i < NP_DCV_BACKENDS_MAX; i++) {
+            np_dcv_backend_t *b = &a->dc_reg.items[i];
+            char label[160];
+            snprintf(label, sizeof label, "%s · exe", b->name);
+            cui_text(ui, b->note, .size = 11, .color = CUI_COLOR_TEXT_MUTED);
+            cui_input(ui, "dc-exe", b->exe, sizeof b->exe, .label = label, .width = CUI_FILL);
+            cui_input(ui, "version", b->version, sizeof b->version,
+                      .label = "版本（可选）", .width = 220);
+            if (cui_checkbox(ui, "启用", &b->enabled)) {
+                np_dcv_enable(&a->dc_reg, b->name, b->enabled);
+                /* 若 exe 为空，np_dcv_enable 会拒绝启用，回退显示 */
+                if (!b->exe[0]) b->enabled = false;
+            }
+        }
+        cui_text(ui, "转换任务", .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_input(ui, "dc-src", a->dc_src, sizeof a->dc_src,
+                  .label = "源文件（本地路径）", .placeholder = "D:/docs/report.md",
+                  .width = CUI_FILL);
+        if (cui_button(ui, "选择源文件…", .variant = CUI_BUTTON_GHOST)) {
+            char path[NP_DCV_PATH_CAP];
+            if (cui_app_file_dialog(NULL, &(cui_file_dialog_opts){
+                    .kind = CUI_FILE_OPEN, .title = "选择待转换文档",
+                    .filter_name = "文档 (*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx)",
+                    .filter = "*.md;*.html;*.docx;*.odt;*.pdf;*.txt;*.epub;*.csv;*.xlsx;*.pptx" },
+                    path, sizeof path)) {
+                snprintf(a->dc_src, sizeof a->dc_src, "%s", path);
+                a->dc_fmt = (int)np_dcv_fmt_from_ext(path);
+                if (a->dc_fmt >= NP_DCV_FMT_COUNT) a->dc_fmt = (int)NP_DCV_FMT_PDF;
+            }
+        }
+        cui_select(ui, "dc-fmt", fmt_items, NP_DCV_FMT_COUNT, &a->dc_fmt,
+                   .label = "目标格式", .width = 240);
+        cui_input(ui, "dc-dst", a->dc_dst, sizeof a->dc_dst,
+                  .label = "输出路径（必须与源文件不同）", .placeholder = "D:/out/report.pdf",
+                  .width = CUI_FILL);
+        cui_select(ui, "dc-be", be_items, nbe, &a->dc_backend,
+                   .label = "后端", .width = 240);
+
+        if (cui_button(ui, "规划并检查降级")) {
+            const char *be = a->dc_backend > 0 && a->dc_backend < nbe
+                           ? be_items[a->dc_backend] : NULL;
+            np_dcv_status_t st = np_dcv_plan(&a->dc_reg, a->dc_src,
+                                           (np_dcv_fmt_t)a->dc_fmt, a->dc_dst,
+                                           be, &a->dc_job, a->dc_preview,
+                                           sizeof a->dc_preview);
+            if (st == NP_DCV_OK) {
+                (void)np_dcv_job_render(&a->dc_job, a->dc_preview,
+                                       sizeof a->dc_preview);
+                np_toast(a, "转换计划就绪", "已生成 argv 向量，待确认执行",
+                         CUI_TONE_SUCCESS);
+            } else {
+                snprintf(a->dc_preview, sizeof a->dc_preview, "[%s] %s",
+                         np_dcv_status_name(st),
+                         a->dc_preview[0] ? a->dc_preview : "无可用转换计划");
+                np_toast(a, "未能规划", np_dcv_status_name(st), CUI_TONE_WARNING);
+            }
+        }
+        if (cui_button(ui, "执行本地转换")) {
+            np_dcv_status_t st = np_dcv_run(&a->dc_job, np_dcv_ui_run, NULL,
+                                          &a->dc_res);
+            (void)st;
+            (void)np_dcv_render(&a->dc_res, a->dc_result_text,
+                               sizeof a->dc_result_text);
+            np_toast(a, "转换结束", np_dcv_status_name(a->dc_res.status),
+                     a->dc_res.status == NP_DCV_OK ? CUI_TONE_SUCCESS
+                                                  : CUI_TONE_WARNING);
+        }
+        cui_text(ui, "argv 预览（本地命令，不含 shell 元字符）",
+                 .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+        cui_textarea(ui, "dc-preview", a->dc_preview, sizeof a->dc_preview,
+                     .height = 80);
+        cui_text(ui, "执行结果", .size = 12, .color = CUI_COLOR_TEXT_MUTED);
+        cui_textarea(ui, "dc-result", a->dc_result_text, sizeof a->dc_result_text,
+                     .height = 100);
+
+        cui_dialog_footer(ui) {
+            if (cui_button(ui, "关闭")) a->dlg_docconv = false;
+        }
+    }
+}
+
 /* X3: 能力缺口 → 多源路由搜索 → 验包安装。搜索用 X9 已注入的传输回调，
  * 下载后的本地目录由用户给出，验包/安装复用 np_skillmgr（不重复实现）。 */
 static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
@@ -9375,6 +9543,10 @@ static void np_config_load(notepad *a) {
             /* X3: 技能搜索源表；坏行 fail-closed：保留内存现状 */
             (void)np_x3_sources_load(&a->x3_sources, val);
         }
+        else if (!strcmp(key, "doccv")) {
+            /* 文档转换桥接后端表；坏行 fail-closed：保留内存现状 */
+            (void)np_dcv_registry_load(&a->dc_reg, val);
+        }
         else if (!strcmp(key, "maclaw_token")) snprintf(a->maclaw_token, sizeof a->maclaw_token, "%s", val);
         else if (!strcmp(key, "maclaw_email")) snprintf(a->maclaw_email, sizeof a->maclaw_email, "%s", val);
         else if (!strcmp(key, "find")) snprintf(a->find_query, sizeof a->find_query, "%s", val);
@@ -9534,6 +9706,12 @@ static void np_config_save(notepad *a) {
         static char x3buf[NP_X3_SAVE_CAP];
         if (np_x3_sources_save(&a->x3_sources, x3buf, sizeof x3buf) && x3buf[0])
             fprintf(f, "x3src=%s\n", x3buf);
+    }
+    /* 文档转换桥接后端表（单行 6KB；独立 static 缓冲避栈） */
+    {
+        static char dcbuf[NP_DCV_SAVE_CAP];
+        if (np_dcv_registry_save(&a->dc_reg, dcbuf, sizeof dcbuf) && dcbuf[0])
+            fprintf(f, "doccv=%s\n", dcbuf);
     }
     /* IMPORTANT: np_cfg_one_line returns the buffer it writes into. Reusing
      * the same buffer for two %s arguments of ONE fprintf makes both print
@@ -16888,6 +17066,8 @@ static void np_frame(cui_ctx *ui, void *user) {
                     a->dlg_searchprof = true;
                 if (cui_menu_item(ui, "技能搜索与安装（X3）…", .icon = CUI_ICON_DOWNLOAD))
                     a->dlg_x3search = true;
+                if (cui_menu_item(ui, "文档转换桥接…", .icon = CUI_ICON_FILE))
+                    a->dlg_docconv = true;
                 if (cui_menu_item(ui, "MCP 工具服务器…", .icon = CUI_ICON_SERVER))
                     a->dlg_mcp = true;
                 if (cui_menu_item(ui, "知识索引与 Context Pack…", .icon = CUI_ICON_SEARCH))
@@ -17889,6 +18069,17 @@ int main(int argc, char **argv) {
     g.x3_dir[0] = '\0';
     memset(&g.x3_audit, 0, sizeof g.x3_audit);
     g.x3_store = np_skill_store_open(NULL);
+    /* 文档转换桥接：默认禁用、exe 空白，不执行任何外部进程 */
+    g.dlg_docconv = false;
+    np_dcv_registry_init(&g.dc_reg);
+    g.dc_src[0] = '\0';
+    g.dc_dst[0] = '\0';
+    g.dc_fmt = (int)NP_DCV_FMT_PDF;
+    g.dc_backend = 0;                    /* 自动 */
+    memset(&g.dc_job, 0, sizeof g.dc_job);
+    memset(&g.dc_res, 0, sizeof g.dc_res);
+    g.dc_preview[0] = '\0';
+    g.dc_result_text[0] = '\0';
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;
