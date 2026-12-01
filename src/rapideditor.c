@@ -88,6 +88,7 @@
 #include "np_x3api.h"          /* X3: 真实 API 适配（HTTP 状态/凭据/响应体门禁） */
 #include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
 #include "np_docconv.h"       /* 文档转换桥接（pandoc/LO headless，可选，注入式进程） */
+#include "np_dcvprobe.h"      /* docconv 后端自动探测（只发现，不执行，不安装） */
 
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
@@ -1011,6 +1012,8 @@ typedef struct notepad {
     np_dcv_result_t dc_res;               /* ~4KB：执行结果 */
     char dc_preview[2048];
     char dc_result_text[4096];
+    bool dcv_probed;                      /* 已执行过后端探测 */
+    np_dcvp_result_t dcv_probe;           /* ~4KB：探测结果（只发现不执行） */
     /* X11: 搜索正文防注入预览（不可信输入，清洗后展示） */
     char x11_preview[2048];
     bool x11_preview_done;
@@ -8140,6 +8143,48 @@ static bool np_dcv_ui_run(const char *const *argv, int argc, char *out,
     }
 }
 
+/* 注入式探测回调：只读存在性判断 + PATH 全路径搜索（无 shell、不执行）。 */
+static bool np_dcv_ui_exists(const char *path, void *user) {
+    (void)user;
+    return np_file_exists(path);
+}
+
+static bool np_dcv_ui_search(const char *name, char *out, size_t cap, void *user) {
+    const char *path = getenv("PATH");
+    const char *p;
+    char seg[2048];
+    (void)user;
+    if (!name || !*name || !out || cap < 2 || !path) return false;
+    p = path;
+    while (*p) {
+        const char *end = strchr(p, ';');
+        if (!end) end = strchr(p, ':');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == 0 || n >= sizeof seg - 64) {
+            p = end ? end + 1 : p + strlen(p);
+            if (!end) break;
+            continue;
+        }
+        memcpy(seg, p, n); seg[n] = 0;
+#ifdef _WIN32
+        {
+            char exe[512];
+            snprintf(exe, sizeof exe, "%s\\%s.exe", seg, name);
+            if (np_file_exists(exe)) { snprintf(out, cap, "%s", exe); return true; }
+        }
+#else
+        {
+            char exe[512];
+            snprintf(exe, sizeof exe, "%s/%s", seg, name);
+            if (np_file_exists(exe)) { snprintf(out, cap, "%s", exe); return true; }
+        }
+#endif
+        if (!end) break;
+        p = end + 1;
+    }
+    return false;
+}
+
 static void np_docconv_dialog(notepad *a, cui_ctx *ui) {
     if (!a->dlg_docconv) return;
     cui_dialog(ui, "文档转换桥接（本地进程 · 可选）", &a->dlg_docconv,
@@ -8170,6 +8215,42 @@ static void np_docconv_dialog(notepad *a, cui_ctx *ui) {
                 np_dcv_enable(&a->dc_reg, b->name, b->enabled);
                 /* 若 exe 为空，np_dcv_enable 会拒绝启用，回退显示 */
                 if (!b->exe[0]) b->enabled = false;
+            }
+        }
+
+        /* 自动探测：只发现（存在性判断 + PATH 搜索），不执行、不安装。 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "自动探测后端", .size = CUI_SIZE_SM)) {
+                a->dcv_probed = np_dcvp_probe(&a->dc_reg,
+                                              np_dcv_ui_exists, np_dcv_ui_search,
+                                              NULL, &a->dcv_probe);
+                if (!a->dcv_probed)
+                    np_toast(a, "探测失败", "内部错误", CUI_TONE_WARNING);
+            }
+            if (a->dcv_probed && cui_button(ui, "清除探测结果", .size = CUI_SIZE_SM,
+                                            .variant = CUI_BUTTON_GHOST))
+                a->dcv_probed = false;
+        }
+        if (a->dcv_probed) {
+            for (i = 0; i < a->dcv_probe.n && i < NP_DCV_BACKENDS_MAX; i++) {
+                np_dcvp_hit_t *h = &a->dcv_probe.items[i];
+                const char *tone = h->found ? "✔ " : "✘ ";
+                char line[NP_DCV_NOTE_CAP + NP_DCV_PATH_CAP + 96];
+                snprintf(line, sizeof line, "%s%s：%s",
+                         tone, h->backend,
+                         h->found ? h->exe : h->note);
+                cui_text(ui, line, .size = 11,
+                         .color = h->found ? CUI_COLOR_FOREGROUND
+                                           : CUI_COLOR_TEXT_MUTED,
+                         .nowrap = false);
+                if (h->found && h->origin != NP_DCVP_HIT_NONE &&
+                    cui_button(ui, "设为默认", .size = CUI_SIZE_SM)) {
+                    if (np_dcvp_apply(&a->dc_reg, &a->dcv_probe, h->backend))
+                        np_toast(a, "已设为默认", h->backend, CUI_TONE_SUCCESS);
+                    else
+                        np_toast(a, "未能应用",
+                                 "已手动配置或路径非法", CUI_TONE_WARNING);
+                }
             }
         }
         cui_text(ui, "转换任务", .size = 13, .font = CUI_FONT_MEDIUM);
@@ -18198,6 +18279,8 @@ int main(int argc, char **argv) {
     g.x3_store = np_skill_store_open(NULL);
     /* 文档转换桥接：默认禁用、exe 空白，不执行任何外部进程 */
     g.dlg_docconv = false;
+    g.dcv_probed = false;
+    memset(&g.dcv_probe, 0, sizeof g.dcv_probe);
     np_dcv_registry_init(&g.dc_reg);
     g.dc_src[0] = '\0';
     g.dc_dst[0] = '\0';

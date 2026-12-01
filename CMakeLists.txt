@@ -104,6 +104,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_f5ooxml.c
                # 文档转换桥接（pandoc/LibreOffice headless 可选，argv 化注入式进程，降级到内置解析）
                src/np_docconv.c
+               # docconv 后端自动探测（注入式 exists/PATH，只发现不执行，降级提示）
+               src/np_dcvprobe.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
