@@ -38,10 +38,13 @@ if errorlevel 1 goto :fail
 
 echo [3/3] Creating NSIS installer...
 set "OUT=%CD%\dist\RapidEditor-%VER%-windows-%ARCH%-setup.exe"
+rem D1 local-OCR runtime (optional): bundle when present in the repo tree.
+set "NSIS_OCR="
+if exist "vendor\rapidocrlite\x64\rapidocrlite.dll" if exist "models\ocr\PP-OCRv6_det_small.onnx" if exist "models\ocr\PP-OCRv6_rec_small.onnx" if exist "models\ocr\PP-OCRv6_dict.txt" set "NSIS_OCR=-DOCR_DLL=%CD%\vendor\rapidocrlite\x64\rapidocrlite.dll -DOCR_DET=%CD%\models\ocr\PP-OCRv6_det_small.onnx -DOCR_REC=%CD%\models\ocr\PP-OCRv6_rec_small.onnx -DOCR_DICT=%CD%\models\ocr\PP-OCRv6_dict.txt"
 if /i "%ARCH%"=="arm64" (
-  makensis "-DPRODUCT_VERSION=%VER%" "-DOUTFILE=%OUT%" "-DPAYLOAD_ARM64=%CD%\dist\payload\RapidEditor-arm64.exe" packaging\windows\installer.nsi
+  makensis "-DPRODUCT_VERSION=%VER%" "-DOUTFILE=%OUT%" "-DPAYLOAD_ARM64=%CD%\dist\payload\RapidEditor-arm64.exe" %NSIS_OCR% packaging\windows\installer.nsi
 ) else (
-  makensis "-DPRODUCT_VERSION=%VER%" "-DOUTFILE=%OUT%" "-DPAYLOAD_X64=%CD%\dist\payload\RapidEditor-x64.exe" packaging\windows\installer.nsi
+  makensis "-DPRODUCT_VERSION=%VER%" "-DOUTFILE=%OUT%" "-DPAYLOAD_X64=%CD%\dist\payload\RapidEditor-x64.exe" %NSIS_OCR% packaging\windows\installer.nsi
 )
 if errorlevel 1 goto :fail
 

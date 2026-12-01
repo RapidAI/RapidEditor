@@ -7,6 +7,13 @@
 ;            -DOUTFILE=dist\RapidEditor-1.0.0-windows-universal-setup.exe ^
 ;            packaging\windows\installer.nsi
 ;
+; Optional D1 local-OCR runtime (RapidOCRLite + bundled PP-OCRv6 models):
+;   -DOCR_DLL=vendor\rapidocrlite\x64\rapidocrlite.dll ^
+;   -DOCR_DET=models\ocr\PP-OCRv6_det_small.onnx
+;   -DOCR_REC=models\ocr\PP-OCRv6_rec_small.onnx
+;   -DOCR_DICT=models\ocr\PP-OCRv6_dict.txt
+; Omit all four to ship without OCR (runtime degrades gracefully).
+;
 ; At least one payload is required. When both are given, .onInit detects the
 ; machine (IsNativeARM64 / RunningX64) and the section installs the matching
 ; binary as RapidEditor.exe -- one installer, no architecture choice to make.
@@ -30,6 +37,26 @@ Unicode true
 !ifndef PAYLOAD_X64
 !ifndef PAYLOAD_ARM64
   !error "Pass -DPAYLOAD_X64=<path> and/or -DPAYLOAD_ARM64=<path> (see build_installer.bat)"
+!endif
+!endif
+; D1 本地 OCR（可选依赖）：-DOCR_DLL=<rapidocrlite.dll> -DOCR_DET=<det.onnx>
+; -DOCR_REC=<rec.onnx> -DOCR_DICT=<dict.txt>（缺任一参数则安装包不含 OCR，
+; 运行时自动降级为无 OCR，不阻断打包）。
+!ifndef OCR_DLL
+  !define OCR_DLL ""
+!endif
+!ifndef OCR_DET
+  !define OCR_DET ""
+!endif
+!ifndef OCR_REC
+  !define OCR_REC ""
+!endif
+!ifndef OCR_DICT
+  !define OCR_DICT ""
+!endif
+!if "${OCR_DLL}" != ""
+!if "${OCR_DET}" == ""
+  !error "OCR_DLL given but OCR_DET/OCR_REC/OCR_DICT missing"
 !endif
 !endif
 
@@ -240,6 +267,18 @@ Section "RapidEditor 主程序 (必需)" SEC_MAIN
   Delete "$INSTDIR\wv2-x64.tmp"
   Delete "$INSTDIR\wv2-arm64.tmp"
 
+  ; D1 本地 OCR 运行时（可选依赖）：模型目录平台无关；dll 只有 x64 版，
+  ; ARM64 上 LoadLibrary 失败 -> np_ocr fail-closed 降级为无 OCR。
+  !if "${OCR_DLL}" != ""
+    File "/oname=rapidocrlite.dll" "${OCR_DLL}"
+    SetOutPath "$INSTDIR\models\ocr"
+    File "/oname=PP-OCRv6_det_small.onnx" "${OCR_DET}"
+    File "/oname=PP-OCRv6_rec_small.onnx" "${OCR_REC}"
+    File "/oname=PP-OCRv6_dict.txt" "${OCR_DICT}"
+    SetOutPath "$INSTDIR"
+    DetailPrint "已安装本地 OCR 运行时（RapidOCRLite + PP-OCRv6）"
+  !endif
+
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "Software\${PRODUCT_NAME}" "Install_Dir" "$INSTDIR"
   WriteRegStr HKLM "Software\${PRODUCT_NAME}" "Arch" "$R0"
@@ -310,6 +349,13 @@ Section "Uninstall"
 
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\WebView2Loader.dll"
+  ; D1 本地 OCR 运行时（若安装包含有）
+  Delete "$INSTDIR\rapidocrlite.dll"
+  Delete "$INSTDIR\models\ocr\PP-OCRv6_det_small.onnx"
+  Delete "$INSTDIR\models\ocr\PP-OCRv6_rec_small.onnx"
+  Delete "$INSTDIR\models\ocr\PP-OCRv6_dict.txt"
+  RMDir  "$INSTDIR\models\ocr"
+  RMDir  "$INSTDIR\models"
   Delete "$INSTDIR\bin-x64.tmp"
   Delete "$INSTDIR\bin-arm64.tmp"
   Delete "$INSTDIR\wv2-x64.tmp"

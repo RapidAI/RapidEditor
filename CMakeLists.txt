@@ -92,6 +92,8 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_mmv.c
                # D1 默认注入式后端（stb_image 静态实例：PNG/JPEG/BMP/GIF，WebP 降级）
                src/np_mmv_backend.c
+               # D1 本地 OCR（RapidOCRLite C ABI 动态加载 + 打包 PP-OCRv6 模型）
+               src/np_ocr.c
                # D4 自适应布局数据层（断点/面板预算/比例裁决，UI-free 纯 C99）
                src/np_layout.c
                # X3 Skill/MCP 搜索源路由补齐（注入式 transport，缺口→查询→多源→命中）
@@ -211,7 +213,10 @@ if(WIN32)
     # WebView2 C++ headers (loader functions are resolved via LoadLibrary, so
     # no import .lib is needed).
     target_include_directories(RapidEditor PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/include"
+        # D1 本地 OCR：RapidOCRLite C ABI 头（DLL 同样 LoadLibrary 解析，
+        # 不链接 .lib）。
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/include")
 
     # CommandLineToArgvW / LocalFree for UTF-8 command lines; ws2_32 for the
     # built-in loopback HTTP server used by the HTML Web preview; crypt32 for
@@ -247,6 +252,22 @@ if(WIN32)
         message(STATUS "WebView2 loader: ${RE_WV2_ARCH} (${RE_WV2_DLL})")
     else()
         message(WARNING "WebView2Loader.dll not found at ${RE_WV2_DLL}")
+    endif()
+
+    # D1 本地 OCR（可选依赖）：把 rapidocrlite.dll 与打包 PP-OCRv6 模型
+    # 拷到 exe 旁（vendor/rapidocrlite/x64 + models/ocr），安装包打包脚本
+    # 直接收这两个目录；缺件只是降级（np_ocr fail-closed），不阻断构建。
+    set(RE_OCR_DLL "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/x64/rapidocrlite.dll")
+    if(EXISTS "${RE_OCR_DLL}")
+        add_custom_command(TARGET RapidEditor POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${RE_OCR_DLL}" "$<TARGET_FILE_DIR:RapidEditor>/rapidocrlite.dll"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${CMAKE_CURRENT_SOURCE_DIR}/models/ocr"
+                    "$<TARGET_FILE_DIR:RapidEditor>/models/ocr"
+            COMMENT "Copying rapidocrlite.dll + models/ocr next to RapidEditor.exe")
+    else()
+        message(STATUS "rapidocrlite.dll not found; local OCR disabled (optional)")
     endif()
 
     # Embed the app icon + version info as a native Windows resource so the

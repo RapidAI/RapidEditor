@@ -83,6 +83,7 @@
 #include "np_multimodal.h"     /* D1: 多模态上下文基础（图像元数据+来源打包） */
 #include "np_mmv.h"            /* D1: 视觉分析核心（注入式解码 → 像素摘要） */
 #include "np_mmv_backend.h"    /* D1: 默认 stb 解码后端（WebP 降级） */
+#include "np_ocr.h"            /* D1: 本地 OCR（RapidOCRLite C ABI 动态加载） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
 #include "np_x3check.h"        /* X3: 搜索源配置检查清单（只读，不联网） */
@@ -785,6 +786,11 @@ typedef struct notepad {
     cui_texture mmv_tex;                /* 当前预览纹理（选中项变化时释放） */
     int mmv_tex_w, mmv_tex_h;
     cui_image_view mmv_view;            /* 缩放/平移状态（零值 = 自适应） */
+    /* D1 本地 OCR（RapidOCRLite + 打包 PP-OCRv6 模型；可选依赖，缺失降级） */
+    np_ocr_engine_t *mm_ocr;            /* 延迟打开的引擎句柄（NULL = 未加载） */
+    bool mm_ocr_failed;                 /* 打开失败后本会话不再重试 */
+    char mm_ocr_note[NP_OCR_NOTE_CAP];  /* 最近一次 OCR 检出文本卡 */
+    bool mm_ocr_valid;                  /* mm_ocr_note 是否属于当前选中项 */
     /* D4: 自适应布局（S3 探索池，断点 + 面板预算裁决，只作建议） */
     bool show_layout;
     np_layout_cfg_t ly_cfg;
@@ -2301,6 +2307,8 @@ static void np_request_reload(notepad *a) {
     }
 }
 
+static void np_mm_ocr_shutdown(notepad *a);   /* D1 本地 OCR 引擎兜底释放 */
+
 static void np_request_quit(notepad *a) {
     if (a->auto_save) {
         /* flush everything auto-save could have handled on its own */
@@ -2320,6 +2328,7 @@ static void np_request_quit(notepad *a) {
         a->quit_for_update = false;
         if (!np_updater_install()) return;
     }
+    np_mm_ocr_shutdown(a);   /* 释放本地 OCR 引擎（进程退出前兜底） */
     cui_app_quit(NULL);
 }
 
@@ -14789,6 +14798,127 @@ static void np_collab_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
 }
 
 /* ============================== D1: 多模态上下文基础 ====================== */
+
+/* ---- D1 本地 OCR（RapidOCRLite + 打包 PP-OCRv6 模型；可选依赖） ---------- *
+ * 引擎/模型都在安装目录：vendor/rapidocrlite/x64/rapidocrlite.dll 与
+ * models/ocr/（det/rec/dict）。缺失时 fail-closed 降级为无 OCR，本会话
+ * 不再重试；不写盘、不联网。 */
+static np_ocr_engine_t *np_mm_ocr_get(notepad *a)
+{
+    if (!a || a->mm_ocr_failed) return NULL;
+    if (a->mm_ocr) return a->mm_ocr;
+    char exe_dir[MAX_PATH], dll[MAX_PATH], det[MAX_PATH], rec[MAX_PATH];
+    char dict[MAX_PATH];
+    UINT n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof exe_dir);
+    if (n == 0 || n >= sizeof exe_dir) { a->mm_ocr_failed = true; return NULL; }
+    char *slash = strrchr(exe_dir, '\\');
+    if (slash) *slash = 0;
+    snprintf(dll, sizeof dll, "%s\\vendor\\rapidocrlite\\x64\\rapidocrlite.dll",
+             exe_dir);
+    snprintf(det, sizeof det, "%s\\models\\ocr\\PP-OCRv6_det_small.onnx", exe_dir);
+    snprintf(rec, sizeof rec, "%s\\models\\ocr\\PP-OCRv6_rec_small.onnx", exe_dir);
+    snprintf(dict, sizeof dict, "%s\\models\\ocr\\PP-OCRv6_dict.txt", exe_dir);
+    /* 开发树直接从仓库根跑时 exe_dir 即 build 子目录，向上找仓库根。 */
+    if (GetFileAttributesA(det) == INVALID_FILE_ATTRIBUTES) {
+        char root[MAX_PATH];
+        snprintf(root, sizeof root, "%s", exe_dir);
+        for (int i = 0; i < 4; i++) {
+            char *s = strrchr(root, '\\');
+            if (!s) break;
+            *s = 0;
+            snprintf(det, sizeof det, "%s\\models\\ocr\\PP-OCRv6_det_small.onnx", root);
+            if (GetFileAttributesA(det) != INVALID_FILE_ATTRIBUTES) {
+                snprintf(rec, sizeof rec,
+                         "%s\\models\\ocr\\PP-OCRv6_rec_small.onnx", root);
+                snprintf(dict, sizeof dict,
+                         "%s\\models\\ocr\\PP-OCRv6_dict.txt", root);
+                snprintf(dll, sizeof dll,
+                         "%s\\vendor\\rapidocrlite\\x64\\rapidocrlite.dll", root);
+                break;
+            }
+        }
+    }
+    np_ocr_status_t st;
+    a->mm_ocr = np_ocr_open(dll, det, rec, dict, &st);
+    if (!a->mm_ocr) a->mm_ocr_failed = true;
+    return a->mm_ocr;
+}
+
+static void np_mm_ocr_shutdown(notepad *a)
+{
+    if (!a) return;
+    if (a->mm_ocr) np_ocr_close(a->mm_ocr);
+    a->mm_ocr = NULL;
+    a->mm_ocr_valid = false;
+    a->mm_ocr_note[0] = '\0';
+}
+
+/* 视觉分析成功后对当前选中项跑本地 OCR：重走文件字节 → 头部门禁 →
+ * 注入解码 → RGBA 识别 → 卡注释。OCR 任何失败只降级（toast 警告），
+ * 不影响 mmv 结果本身。 */
+static void np_mm_ocr_run(notepad *a, const np_mm_item_t *sel)
+{
+    if (!a || !sel) return;
+    np_ocr_engine_t *e = np_mm_ocr_get(a);
+    if (!e) {
+        np_toast(a, "本地 OCR 不可用",
+                 "rapidocrlite.dll 或打包模型缺失（可选依赖，像素摘要仍有效）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    FILE *f = fopen(sel->path, "rb");
+    if (!f) { np_toast(a, "OCR 拒绝", "文件不可读", CUI_TONE_WARNING); return; }
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (len <= 0 || len > (12 << 20)) { fclose(f); np_toast(a, "OCR 拒绝", "文件大小越界", CUI_TONE_WARNING); return; }
+    unsigned char *bytes = (unsigned char *)malloc((size_t)len);
+    if (!bytes || fread(bytes, 1, (size_t)len, f) != (size_t)len) {
+        free(bytes); fclose(f);
+        np_toast(a, "OCR 拒绝", "文件读取不完整", CUI_TONE_WARNING);
+        return;
+    }
+    fclose(f);
+    /* 头部门禁：格式/宽高必须与清单一致（与 np_mmv 同一防线）。 */
+    long hw = 0, hh = 0;
+    int fmt = np_mm_detect(bytes, len, &hw, &hh);
+    if (fmt != sel->fmt || hw != sel->w || hh != sel->h) {
+        free(bytes);
+        np_toast(a, "OCR 拒绝", "头部与清单不一致（文件可能已被替换）",
+                 CUI_TONE_WARNING);
+        return;
+    }
+    unsigned char *rgba = (unsigned char *)malloc((size_t)hw * (size_t)hh * 4);
+    if (!rgba) { free(bytes); np_toast(a, "OCR 拒绝", "内存不足", CUI_TONE_WARNING); return; }
+    int ow = 0, oh = 0;
+    if (!np_mmv_stb_decode(bytes, (size_t)len, (int)hw, (int)hh,
+                           rgba, (size_t)hw * (size_t)hh * 4, &ow, &oh, NULL)) {
+        free(bytes); free(rgba);
+        np_toast(a, "OCR 拒绝", "该格式无内置解码器", CUI_TONE_WARNING);
+        return;
+    }
+    free(bytes);
+    np_ocr_line_t lines[32];
+    int n = 0;
+    np_ocr_status_t st = np_ocr_recognize_rgba(e, rgba, ow, oh,
+                                               lines, 32, &n);
+    free(rgba);
+    if (st != NP_OCR_OK && st != NP_OCR_ERR_CAP) {
+        char why[NP_OCR_ERRMSG_CAP + 64];
+        snprintf(why, sizeof why, "%s%s%s", np_ocr_status_name(st),
+                 np_ocr_last_error(e)[0] ? "：" : "", np_ocr_last_error(e));
+        np_toast(a, "OCR 失败", why, CUI_TONE_WARNING);
+        return;
+    }
+    a->mm_ocr_valid = np_ocr_render_note(lines, n, a->mm_ocr_note,
+                                         sizeof a->mm_ocr_note);
+    if (a->mm_ocr_valid)
+        np_toast(a, "本地 OCR 完成", "检出文本已追加到视觉上下文卡区域",
+                 CUI_TONE_SUCCESS);
+    else
+        np_toast(a, "OCR 结果渲染失败", "缓冲不足", CUI_TONE_WARNING);
+}
+
 static void np_mmv_release_tex(notepad *a)
 {
     if (!a) return;
@@ -14848,6 +14978,8 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                     np_mmv_release_tex(a);
                     memset(&a->mmv, 0, sizeof a->mmv);
                     a->mmv_valid = false;
+                    a->mm_ocr_valid = false;
+                    a->mm_ocr_note[0] = '\0';
                     a->mm_sel = -1;
                     a->mm_card[0] = '\0';
                 }
@@ -14892,6 +15024,8 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                             np_mmv_release_tex(a);
                             memset(&a->mmv, 0, sizeof a->mmv);
                             a->mmv_valid = false;
+                            a->mm_ocr_valid = false;
+                            a->mm_ocr_note[0] = '\0';
                         }
                         a->mm_sel = (a->mm_sel == i) ? -1 : i;
                     }
@@ -14921,6 +15055,7 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                         np_toast(a, "视觉分析完成",
                                  "8x8 亮度网格与候选卡已生成（像素统计，非语义理解）",
                                  CUI_TONE_SUCCESS);
+                        np_mm_ocr_run(a, sel);   /* 本地 OCR 追加（可选，失败降级） */
                     } else {
                         char why[192];
                         snprintf(why, sizeof why, "%s%s",
@@ -14959,6 +15094,14 @@ static void np_mm_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                              .label = "视觉上下文卡（候选文本）", .height = 170);
                 if (a->ui && cui_button(ui, "复制视觉卡", .size = CUI_SIZE_SM))
                     cui_set_clipboard_text(a->ui, a->mmv.card);
+            }
+            if (a->mm_ocr_valid && a->mm_ocr_note[0]) {
+                cui_textarea(ui, "mm-ocr-note", a->mm_ocr_note,
+                             sizeof a->mm_ocr_note,
+                             .label = "本地 OCR 检出文本（RapidOCRLite · 离线）",
+                             .height = 150);
+                if (a->ui && cui_button(ui, "复制 OCR 文本", .size = CUI_SIZE_SM))
+                    cui_set_clipboard_text(a->ui, a->mm_ocr_note);
             }
             if (a->mmv_tex)
                 cui_image_viewer_ex(ui, "mmv-viewer", a->mmv_tex,

@@ -101,6 +101,7 @@ if ($LASTEXITCODE -ne 0) { Write-Host "CONFIG CHECK FAILED" -ForegroundColor Red
 else { Write-Host "PASSED" -ForegroundColor Green }
 
 $tests = @(
+    @{ name = "test_ocr";     src = "scripts\test_ocr.c";      link = @("src\np_ocr.c") },
     @{ name = "test_fence";   src = "scripts\test_fence.c";   link = @() },
     @{ name = "test_inline";  src = "scripts\test_inline.c";  link = @() },
     @{ name = "test_openai";  src = "scripts\test_openai.c";  link = @("src\np_openai.c") },
@@ -196,7 +197,11 @@ foreach ($t in $tests) {
     $srcs = @((Join-Path $repo $t.src)) + ($t.link | ForEach-Object { Join-Path $repo $_ })
     $hhFlags = @()
     if ($useHH) { $hhFlags = @("/MDd", "/FI", (Join-Path $out "heapguard.h")) }
-    cl /nologo /utf-8 /W4 @hhFlags /I (Join-Path $repo "src") /I $out /Fe:"$($t.name).exe" @srcs |
+    # vendor/rapidocrlite/include: np_ocr binds the C ABI via LoadLibrary but
+    # still includes the header for struct layout and constants.
+    cl /nologo /utf-8 /W4 @hhFlags /I (Join-Path $repo "src") `
+        /I (Join-Path $repo "vendor\rapidocrlite\include") /I $out `
+        /Fe:"$($t.name).exe" @srcs |
         Select-String -Pattern "error|warning"
     if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; $fail++; continue }
     $exe = ".\$($t.name).exe"

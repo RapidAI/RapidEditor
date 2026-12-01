@@ -5,6 +5,8 @@
 #            (nine scenarios; the scrub-key case reads env X3_E2E_KEY).
 # - e2e_dcv: np_dcv plan -> real pandoc spawn -> render (skips when pandoc
 #            is not installed; set PANDOC_EXE to point at a specific exe).
+# - e2e_ocr: D1 local OCR -> real rapidocrlite.dll + bundled PP-OCRv6 models
+#            (skips when vendor/rapidocrlite is absent).
 #
 # -HardHeap: build the harnesses with the debug CRT + the same forced-include
 # heap guard run_tests.ps1 uses (whole-heap check on every alloc/free).
@@ -37,7 +39,7 @@ $sdkVer = Get-ChildItem "$sdk\Include" -Directory | Where-Object { $_.Name -like
 if (-not $sdkVer) { Write-Error "Windows SDK not found under $sdk" }
 $ver = $sdkVer.Name
 
-$env:INCLUDE = "$vsDir\include;$sdk\Include\$ver\ucrt;$sdk\Include\$ver\shared;$sdk\Include\$ver\um;$repo\src"
+$env:INCLUDE = "$vsDir\include;$sdk\Include\$ver\ucrt;$sdk\Include\$ver\shared;$sdk\Include\$ver\um;$repo\src;$repo\vendor\rapidocrlite\include"
 $env:LIB = "$vsDir\lib\x64;$sdk\Lib\$ver\ucrt\x64;$sdk\Lib\$ver\um\x64"
 $env:PATH = "$vsDir\bin\Hostx64\x64;$env:PATH"
 
@@ -68,19 +70,30 @@ $fail = 0
 Write-Host "== build e2e_x3 ==" -ForegroundColor Cyan
 Set-Location $out
 cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
+    /I "$repo\vendor\CUI\include" `
     /Fe:e2e_x3.exe `
     "$repo\scripts\e2e_x3.c" `
     "$repo\src\np_x3api.c" "$repo\src\np_net.c" "$repo\src\np_skillsearch.c" `
     "$repo\src\np_searchprofile.c" "$repo\src\np_skillmgr.c" "$repo\src\np_texttools.c" `
     "$repo\src\np_capability.c" "$repo\src\np_patch.c" "$repo\src\np_job.c" `
-    "$repo\src\np_integrity.c" user32.lib winhttp.lib |
-    Select-String -Pattern "error|warning"
+    "$repo\src\np_integrity.c" "$repo\src\np_zip.c" `
+    "$repo\vendor\CUI\src\cui_inflate.c" user32.lib winhttp.lib |
+    Select-String -Pattern "error"
 if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
 
 Write-Host "== build e2e_dcv ==" -ForegroundColor Cyan
 cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
+    /I "$repo\vendor\rapidocrlite\include" `
     /Fe:e2e_dcv.exe `
     "$repo\scripts\e2e_dcv_pandoc.c" "$repo\src\np_docconv.c" |
+    Select-String -Pattern "error|warning"
+if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
+
+Write-Host "== build e2e_ocr ==" -ForegroundColor Cyan
+cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
+    /I "$repo\vendor\rapidocrlite\include" `
+    /Fe:e2e_ocr.exe `
+    "$repo\scripts\e2e_ocr.c" "$repo\src\np_ocr.c" |
     Select-String -Pattern "error|warning"
 if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
 
@@ -108,6 +121,13 @@ Copy-Item (Join-Path $repo "tests\golden\docconv_test.md") $out -Force
 Push-Location $out
 & ".\e2e_dcv.exe"
 if ($LASTEXITCODE -ne 0) { Write-Host "E2E_DCV FAILED" -ForegroundColor Red; $fail++ }
+Pop-Location
+
+# ---- run e2e_ocr against the bundled vendor dll + models ---------------
+Write-Host "== e2e_ocr (real rapidocrlite.dll + PP-OCRv6) ==" -ForegroundColor Cyan
+Push-Location $repo   # harness locates vendor/ + models/ from the repo root
+& "$out\e2e_ocr.exe"
+if ($LASTEXITCODE -ne 0) { Write-Host "E2E_OCR FAILED" -ForegroundColor Red; $fail++ }
 Pop-Location
 
 if ($fail -gt 0) { Write-Host "`n$fail E2E harness(es) failed" -ForegroundColor Red; exit 1 }
