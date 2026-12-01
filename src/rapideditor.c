@@ -85,6 +85,7 @@
 #include "np_mmv_backend.h"    /* D1: 默认 stb 解码后端（WebP 降级） */
 #include "np_layout.h"         /* D4: 自适应布局数据层（断点/预算/比例裁决，只作建议） */
 #include "np_skillsearch.h"    /* X3: Skill/MCP 搜索源路由（补齐 np_skillmgr 上层缺口） */
+#include "np_x3check.h"        /* X3: 搜索源配置检查清单（只读，不联网） */
 #include "np_x3api.h"          /* X3: 真实 API 适配（HTTP 状态/凭据/响应体门禁） */
 #include "np_f5path.h"        /* F5: 格式路径语法与证据回跳（包装 B5 Citation） */
 #include "np_docconv.h"       /* 文档转换桥接（pandoc/LO headless，可选，注入式进程） */
@@ -999,6 +1000,8 @@ typedef struct notepad {
     np_x3_audit_t x3_audit;
     np_x3_api_result_t x3_api;            /* 真实 API 适配结果（含脱敏错误） */
     char x3_audit_text[NP_X3_AUDIT_CAP];
+    bool x3chk_done;                      /* 已执行配置检查 */
+    np_x3c_report_t x3chk[NP_X3_SOURCE_MAX];  /* 每源检查报告（只读） */
     char x3_dir[NP_PATH_CAP];            /* 本地已解压包目录 */
     np_skill_store_t *x3_store;
     /* 文档转换桥接（可选；默认禁用，仅本地进程，不上传内容） */
@@ -8373,6 +8376,45 @@ static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
             if (cui_button(ui, line, .size = CUI_SIZE_SM, .selected = s->enabled))
                 (void)np_x3_source_set_enabled(&a->x3_sources, s->name,
                                                !s->enabled);
+        }
+
+        /* 配置检查：逐源清单（endpoint/同源/凭据形态/范围），只读不联网。 */
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "配置检查", .size = CUI_SIZE_SM)) {
+                for (int i = 0; i < a->x3_sources.n &&
+                                 i < NP_X3_SOURCE_MAX; i++)
+                    np_x3c_check_source(&a->x3_sources.it[i],
+                                        &a->x3chk[i]);
+                a->x3chk_done = true;
+            }
+            if (a->x3chk_done &&
+                cui_button(ui, "清除检查结果", .size = CUI_SIZE_SM,
+                           .variant = CUI_BUTTON_GHOST))
+                a->x3chk_done = false;
+        }
+        if (a->x3chk_done) {
+            for (int i = 0; i < a->x3_sources.n &&
+                             i < NP_X3_SOURCE_MAX; i++) {
+                const np_x3c_report_t *r = &a->x3chk[i];
+                bool blocked = false, warned = false;
+                for (int k = 0; k < r->n; k++) {
+                    if (r->items[k].sev == NP_X3C_BLOCK) blocked = true;
+                    if (r->items[k].sev == NP_X3C_WARN)  warned = true;
+                }
+                snprintf(line, sizeof line, "%s%s · %s",
+                         blocked ? "✘ " : (warned ? "⚠ " : "✔ "),
+                         a->x3_sources.it[i].name,
+                         r->ready ? "可投入搜索" : "存在阻断项，搜索必拒");
+                cui_text(ui, line, .size = 11,
+                         .color = blocked ? CUI_COLOR_DANGER
+                                : warned  ? CUI_COLOR_WARNING
+                                          : CUI_COLOR_FOREGROUND);
+                char items_buf[NP_X3C_ITEMS_MAX *
+                               (NP_X3C_ITEM_CAP + NP_X3C_DETAIL_CAP + 16)];
+                if (np_x3c_render(r, items_buf, sizeof items_buf))
+                    cui_text(ui, items_buf, .size = 10,
+                             .color = CUI_COLOR_TEXT_MUTED, .nowrap = false);
+            }
         }
         cui_separator(ui);
         cui_input(ui, "x3-task", a->x3_task, sizeof a->x3_task,
@@ -18305,6 +18347,8 @@ int main(int argc, char **argv) {
     g.x3_task[0] = '\0';
     g.x3_failure[0] = '\0';
     np_x3_sources_init(&g.x3_sources);
+    g.x3chk_done = false;
+    memset(&g.x3chk, 0, sizeof g.x3chk);
     g.x3_nhits = 0;
     g.x3_sel = -1;
     g.x3_audit_text[0] = '\0';

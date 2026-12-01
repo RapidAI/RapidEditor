@@ -147,6 +147,7 @@ $tests = @(
     @{ name = "test_dcvprobe"; src = "scripts\test_dcvprobe.c"; link = @("src\np_dcvprobe.c","src\np_docconv.c"); runIn = "repo" }
     @{ name = "test_mmv"; src = "scripts\test_mmv.c"; link = @("src\np_mmv.c","src\np_mmv_backend.c","src\np_multimodal.c","src\np_integrity.c"); runIn = "repo" }
     @{ name = "test_x3api"; src = "scripts\test_x3api.c"; link = @("src\np_x3api.c","src\np_skillsearch.c","src\np_searchprofile.c","src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c"); runIn = "repo" }
+    @{ name = "test_x3check"; src = "scripts\test_x3check.c"; link = @("src\np_x3check.c","src\np_skillsearch.c","src\np_searchprofile.c","src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c"); runIn = "repo" }
 )
 
 foreach ($t in $tests) {
