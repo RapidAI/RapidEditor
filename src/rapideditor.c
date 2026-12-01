@@ -520,6 +520,7 @@ typedef struct notepad {
     int  startup_count;
     int  startup_cur[NP_DOC_MAX];       /* session caret per startup path, -1 = none */
     char startup_bt[64];                /* --bt=<builtin> applied to opened hex docs */
+    char startup_panel[16];             /* --panel=<id> deep-links straight to a dock */
     char recent[NP_RECENT_MAX][NP_PATH_CAP];
     int  recent_count;
     np_draft_entry drafts[NP_DOC_MAX];  /* recoverable unsaved buffers */
@@ -16836,6 +16837,33 @@ static void np_frame(cui_ctx *ui, void *user) {
             }
             a->startup_bt[0] = 0;       /* apply once */
         }
+        if (a->startup_panel[0]) {
+            /* --panel=<id>: deep-link straight to a dock.  Docks are mutually
+             * exclusive, so clear the whole chain first; an unknown id simply
+             * leaves every dock closed (fail-closed, no guessing). */
+            a->show_ai = a->show_review = a->show_plan = false;
+            a->show_workbench = a->show_ooxml = a->show_b4 = false;
+            a->show_agent = a->show_t8 = a->show_c1 = false;
+            a->show_c4 = a->show_rag = a->show_collab = false;
+            a->show_mm = a->show_layout = a->show_f5 = false;
+            const char *p = a->startup_panel;
+            if      (!strcmp(p, "ai"))        a->show_ai = true;
+            else if (!strcmp(p, "review"))    a->show_review = true;
+            else if (!strcmp(p, "plan"))      a->show_plan = true;
+            else if (!strcmp(p, "workbench")) a->show_workbench = true;
+            else if (!strcmp(p, "ooxml"))     a->show_ooxml = true;
+            else if (!strcmp(p, "b4"))        a->show_b4 = true;
+            else if (!strcmp(p, "agent"))     a->show_agent = true;
+            else if (!strcmp(p, "t8"))        a->show_t8 = true;
+            else if (!strcmp(p, "c1"))        a->show_c1 = true;
+            else if (!strcmp(p, "c4"))        a->show_c4 = true;
+            else if (!strcmp(p, "rag"))       a->show_rag = true;
+            else if (!strcmp(p, "collab"))    a->show_collab = true;
+            else if (!strcmp(p, "mm"))        a->show_mm = true;
+            else if (!strcmp(p, "layout"))    a->show_layout = true;
+            else if (!strcmp(p, "f5"))        a->show_f5 = true;
+            a->startup_panel[0] = 0;    /* apply once */
+        }
         a->quiet = false;
         {   /* reveal the file opened from the command line (the sync below
              * would otherwise keep the follow block from ever firing) */
@@ -18428,6 +18456,8 @@ int main(int argc, char **argv) {
                                 arg, NP_PATH_CAP, NULL, NULL);
             if (!strncmp(arg, "--bt=", 5))
                 snprintf(g.startup_bt, sizeof g.startup_bt, "%s", arg + 5);
+            else if (!strncmp(arg, "--panel=", 8))
+                snprintf(g.startup_panel, sizeof g.startup_panel, "%s", arg + 8);
             else
                 snprintf(g.startup[g.startup_count++], NP_PATH_CAP, "%s", arg);
         }
@@ -18437,6 +18467,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc && g.startup_count < NP_DOC_MAX; i++) {
         if (!strncmp(argv[i], "--bt=", 5))
             snprintf(g.startup_bt, sizeof g.startup_bt, "%s", argv[i] + 5);
+        else if (!strncmp(argv[i], "--panel=", 8))
+            snprintf(g.startup_panel, sizeof g.startup_panel, "%s", argv[i] + 8);
         else
             snprintf(g.startup[g.startup_count++], NP_PATH_CAP, "%s", argv[i]);
     }
