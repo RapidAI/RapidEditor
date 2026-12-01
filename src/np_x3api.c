@@ -216,7 +216,11 @@ np_x3_api_status_t np_x3_api_search(const np_x3_sources_t *ss,
         out->status = NP_X3_API_OK;
         out->error[0] = '\0';          /* 成功时不留前序源的失败原因 */
     }
-    else if (a.attempts == 0 && a.rejected > 0) {
+    else if (a.attempts == 0 && a.rejected > 0 &&
+             worst == NP_X3_API_ERR_SEARCH) {
+        /* BLOCKED 只在「没有任何源级真实错误、纯被域名门禁拦下」时成立。
+         * 默认启用的内置占位源（skillhub，空白名单）也会贡献 rejected，
+         * 若不检查 worst，真实源的错误（如缺凭据）会被误标成 BLOCKED。 */
         out->status = NP_X3_API_ERR_BLOCKED;
         snprintf(out->error, sizeof out->error, "全部源被域名白名单拦下");
     } else if (worst == NP_X3_API_ERR_SEARCH) {

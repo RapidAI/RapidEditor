@@ -200,6 +200,35 @@ static void test_secret_gate(void)
     CHECK(c.calls == 1 && c.secret[0] == '\0' && c.resolves == 0);
 }
 
+static void test_blocked_vs_worst(void)
+{
+    np_x3_sources_t ss;
+    np_gd_signal_t sig;
+    np_skill_search_hit_t hits[NP_X3_HITS_MAX];
+    np_x3_api_result_t r;
+    tctx c;
+
+    /* 内置占位源（skillhub，空白名单，默认启用）保持不动，真实源缺凭据：
+     * 终态必须报 NO_SECRET（真实源级错误），不得被占位源的域名门禁拒绝
+     * 计入 rejected 后误标成 BLOCKED。 */
+    sig_init(&sig);
+    setup(&ss, "hub.example", "env:X3_TOKEN", 90);
+    (void)np_x3_source_set_enabled(&ss, "skillhub", true);   /* 恢复默认占位源 */
+    memset(&c, 0, sizeof c);
+    c.status = 200; c.body = GOOD_JSON; c.key = NULL;
+    CHECK(np_x3_api_search(&ss, &sig, tx, res, &c,
+                           hits, 4, &r) == NP_X3_API_ERR_NO_SECRET);
+    CHECK(strstr(r.error, "凭据为空") != NULL);
+    CHECK(r.audit.rejected >= 1);        /* 占位源贡献 rejected，但不改变终态 */
+
+    /* 同配置但凭据可用 → 正常命中，不受占位源影响 */
+    memset(&c, 0, sizeof c);
+    c.status = 200; c.body = GOOD_JSON; c.key = "mock-token";
+    CHECK(np_x3_api_search(&ss, &sig, tx, res, &c,
+                           hits, 4, &r) == NP_X3_API_OK);
+    CHECK(r.hits == 2);                  /* GOOD_JSON 含 2 命中；占位源不影响 */
+}
+
 static void test_http_and_body(void)
 {
     np_x3_sources_t ss;
@@ -303,6 +332,7 @@ int main(void)
     test_status_names();
     test_success_and_args();
     test_secret_gate();
+    test_blocked_vs_worst();
     test_http_and_body();
     test_gates_and_fallback();
     printf("test_x3api: %d checks, %d failures\n", checks, fails);

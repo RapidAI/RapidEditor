@@ -258,6 +258,11 @@ static char *np_net_request_win(const char *url, const char *bearer,
                                 const np_net_opts *o, int *status_out,
                                 np_net_chunk_cb cb, void *user) {
     char *result = NULL;
+    /* buf 在 done: 标签处被检查/释放，而多处 goto done 位于其初始化之前
+     * （如所有非 2xx 状态的提前退出），必须在这里初始化为 NULL，
+     * 否则读未初始化栈值 → free 随机指针 → 堆损坏。 */
+    char *buf = NULL;
+    size_t cap = 0, used = 0;
     HINTERNET hs = NULL, hc = NULL, hr = NULL;
     if (status_out) *status_out = 0;
 
@@ -329,8 +334,8 @@ static char *np_net_request_win(const char *url, const char *bearer,
         net_err(o, m); goto done;
     }
 
-    size_t cap = cb ? 0 : 4096, used = 0;
-    char *buf = cb ? NULL : (char *)malloc(cap);
+    cap = cb ? 0 : 4096;
+    if (!cb) buf = (char *)malloc(cap);
     if (!cb && !buf) { net_err(o, "内存不足"); goto done; }
     for (;;) {
         if (net_cancelled(o)) { net_err(o, "已取消"); if (status_out) *status_out = 0; goto done; }
