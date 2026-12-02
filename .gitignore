@@ -29,6 +29,12 @@ installer-output/
 !vendor/webview2/**/*.dll
 !vendor/webview2/**/*.lib
 
+# RapidOCRLite runtime is a vendored, version-pinned SDK binary (SHA256 checked
+# on ingest) plus bundled PP-OCRv6 models. NSIS packaging and CMake POST_BUILD
+# look for it in-tree; without the exception a fresh CI checkout silently
+# produces an installer with no local OCR backend.
+!vendor/rapidocrlite/**/*.dll
+
 # Python helpers
 __pycache__/
 *.pyc
