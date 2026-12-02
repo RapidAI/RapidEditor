@@ -10,24 +10,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
 
+/* Local OCR ships as a Windows DLL (LoadLibrary/GetProcAddress), so the
+ * engine backend is Windows-only. Other platforms still compile this module
+ * (it is in the shared CMake source list) with a fail-closed stub; the
+ * text renderer below stays available everywhere. */
+#if defined(_WIN32)
+#include <windows.h>
 #define RPOCR_NO_OPTIONS_INIT_MACRO
 #include "rapidocrlite/rapidocrlite.h"
-
-struct np_ocr_engine {
-    HMODULE dll;
-    rpocr_ocr *ocr;
-    char errmsg[NP_OCR_ERRMSG_CAP];
-};
-
-typedef void (*fn_options_init_ex)(rpocr_options *, size_t);
-typedef rpocr_ocr *(*fn_create)(const char *, const char *, const char *,
-                                const rpocr_options *);
-typedef void (*fn_destroy)(rpocr_ocr *);
-typedef int (*fn_recognize)(rpocr_ocr *, const rpocr_image *, rpocr_result *);
-typedef void (*fn_result_free)(rpocr_result *);
-typedef const char *(*fn_last_error)(void);
+#endif
 
 const char *np_ocr_status_name(np_ocr_status_t st)
 {
@@ -42,6 +34,21 @@ const char *np_ocr_status_name(np_ocr_status_t st)
     }
     return "UNKNOWN";
 }
+
+#if defined(_WIN32)
+struct np_ocr_engine {
+    HMODULE dll;
+    rpocr_ocr *ocr;
+    char errmsg[NP_OCR_ERRMSG_CAP];
+};
+
+typedef void (*fn_options_init_ex)(rpocr_options *, size_t);
+typedef rpocr_ocr *(*fn_create)(const char *, const char *, const char *,
+                                const rpocr_options *);
+typedef void (*fn_destroy)(rpocr_ocr *);
+typedef int (*fn_recognize)(rpocr_ocr *, const rpocr_image *, rpocr_result *);
+typedef void (*fn_result_free)(rpocr_result *);
+typedef const char *(*fn_last_error)(void);
 
 const char *np_ocr_last_error(np_ocr_engine_t *e)
 {
@@ -209,6 +216,36 @@ np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
     p_free(&res);
     return st;
 }
+
+#else  /* !_WIN32 — no local OCR runtime on this platform */
+
+const char *np_ocr_last_error(np_ocr_engine_t *e)
+{
+    (void)e;
+    return "本地 OCR 仅支持 Windows";
+}
+
+np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
+                             const char *rec, const char *dict,
+                             np_ocr_status_t *err)
+{
+    (void)dll_path; (void)det; (void)rec; (void)dict;
+    if (err) *err = NP_OCR_ERR_BACKEND;
+    return NULL;
+}
+
+void np_ocr_close(np_ocr_engine_t *e) { (void)e; }
+
+np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
+                                      const unsigned char *rgba, int w, int h,
+                                      np_ocr_line_t *out, int cap, int *out_n)
+{
+    (void)e; (void)rgba; (void)w; (void)h; (void)out; (void)cap;
+    if (out_n) *out_n = 0;
+    return NP_OCR_ERR_BACKEND;
+}
+
+#endif  /* _WIN32 */
 
 bool np_ocr_render_note(const np_ocr_line_t *lines, int n,
                         char *out, size_t ocap)
