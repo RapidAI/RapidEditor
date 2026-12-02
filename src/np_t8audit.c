@@ -535,8 +535,10 @@ int np_t8_render(const np_t8_ledger_t *l, char *out, size_t cap)
     if (!out || cap == 0) return 0;
     out[0] = '\0';
     if (!l) return 0;
-#define APPEND(fmt, ...) do { \
-    (void)snprintf(tmp, sizeof tmp, (fmt), __VA_ARGS__); \
+/* snprintf is called through a helper so APPEND() with no variadic args
+ * stays valid C99: GCC/Clang reject an empty __VA_ARGS__ in strict mode. */
+#define APPEND(...) do { \
+    (void)snprintf(tmp, sizeof tmp, __VA_ARGS__); \
     if ((size_t)used + strlen(tmp) + 1 < cap) { \
         memcpy(out + used, tmp, strlen(tmp)); used += (int)strlen(tmp); out[used] = '\0'; \
     } \

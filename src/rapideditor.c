@@ -2322,11 +2322,11 @@ static void np_request_quit(notepad *a) {
     }
     /* An update installs only after the editor is ready to exit: launching
      * the installer first would leave this process holding the old .exe and
-     * the user would see both windows.  A failed launch keeps us alive so the
-     * error stays visible in the update dialog. */
+     * the user would see both windows. np_updater_install() is void in this
+     * build; its error text (if any) lives in np_updater_dl_error(). */
     if (a->quit_for_update) {
         a->quit_for_update = false;
-        if (!np_updater_install()) return;
+        np_updater_install();
     }
     np_mm_ocr_shutdown(a);   /* 释放本地 OCR 引擎（进程退出前兜底） */
     cui_app_quit(NULL);

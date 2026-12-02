@@ -237,6 +237,7 @@ typedef enum cui_key {
     CUI_KEY_F1, CUI_KEY_F2, CUI_KEY_F3, CUI_KEY_F4, CUI_KEY_F5, CUI_KEY_F6,
     CUI_KEY_F7, CUI_KEY_F8, CUI_KEY_F9, CUI_KEY_F10, CUI_KEY_F11, CUI_KEY_F12,
     CUI_KEY_BACKSLASH,
+    CUI_KEY_BACK,   /* Android system back / touch edge swipe: app decides what to close */
     CUI_KEY_COUNT
 } cui_key;
 
