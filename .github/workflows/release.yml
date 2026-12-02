@@ -173,9 +173,8 @@ jobs:
       - name: Diagnose pkg failure
         if: steps.build_pkg.outcome == 'failure'
         run: |
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          tail -120 build-pkg.log >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|FAILED:|fatal:|undefined reference|No such file|Error " build-pkg.log | tail -20 | \
+            while IFS= read -r line; do echo "::error::${line}"; done
           exit 1
       - name: Fail if build failed
         if: steps.build_pkg.outcome == 'failure'
@@ -220,9 +219,8 @@ jobs:
       - name: Diagnose AppImage failure
         if: steps.build_appimage.outcome == 'failure'
         run: |
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          tail -120 build-appimage.log >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|FAILED:|fatal:|undefined reference|No such file|Error " build-appimage.log | tail -20 | \
+            while IFS= read -r line; do echo "::error::${line}"; done
           exit 1
       - name: Fail if build failed
         if: steps.build_appimage.outcome == 'failure'
@@ -281,9 +279,8 @@ jobs:
       - name: Diagnose APK failure
         if: steps.build_apk.outcome == 'failure'
         run: |
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          tail -120 build-apk.log >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          grep -E "error:|FAILED:|fatal:|undefined reference|No such file|Error " build-apk.log | tail -20 | \
+            while IFS= read -r line; do echo "::error::${line}"; done
           exit 1
       - name: Fail if build failed
         if: steps.build_apk.outcome == 'failure'
