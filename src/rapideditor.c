@@ -14504,7 +14504,12 @@ static void np_c4_panel_dock(cui_ctx *ui, notepad *a, np_doc *d) {
                 {
                     time_t tt = (time_t)e->ts;
                     struct tm tmv;
-                    if (localtime_s(&tmv, &tt) == 0)
+#if defined(_WIN32)
+                    int got = (localtime_s(&tmv, &tt) == 0);
+#else
+                    int got = (localtime_r(&tt, &tmv) != NULL);
+#endif
+                    if (got)
                         snprintf(tbuf, sizeof tbuf, "%02d:%02d", tmv.tm_hour,
                                  tmv.tm_min);
                     else
@@ -14807,6 +14812,12 @@ static np_ocr_engine_t *np_mm_ocr_get(notepad *a)
 {
     if (!a || a->mm_ocr_failed) return NULL;
     if (a->mm_ocr) return a->mm_ocr;
+#if !defined(_WIN32)
+    /* Local OCR is a Windows DLL; np_ocr_open() on other platforms is a
+     * fail-closed stub. Mark failed once and skip all Windows-only paths. */
+    a->mm_ocr_failed = true;
+    return NULL;
+#else
     char exe_dir[MAX_PATH], dll[MAX_PATH], det[MAX_PATH], rec[MAX_PATH];
     char dict[MAX_PATH];
     UINT n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof exe_dir);
@@ -14842,6 +14853,7 @@ static np_ocr_engine_t *np_mm_ocr_get(notepad *a)
     a->mm_ocr = np_ocr_open(dll, det, rec, dict, &st);
     if (!a->mm_ocr) a->mm_ocr_failed = true;
     return a->mm_ocr;
+#endif  /* _WIN32 */
 }
 
 static void np_mm_ocr_shutdown(notepad *a)
