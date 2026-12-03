@@ -254,22 +254,6 @@ if(WIN32)
         message(WARNING "WebView2Loader.dll not found at ${RE_WV2_DLL}")
     endif()
 
-    # D1 本地 OCR（可选依赖）：把 rapidocrlite.dll 与打包 PP-OCRv6 模型
-    # 拷到 exe 旁（vendor/rapidocrlite/x64 + models/ocr），安装包打包脚本
-    # 直接收这两个目录；缺件只是降级（np_ocr fail-closed），不阻断构建。
-    set(RE_OCR_DLL "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/x64/rapidocrlite.dll")
-    if(EXISTS "${RE_OCR_DLL}")
-        add_custom_command(TARGET RapidEditor POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${RE_OCR_DLL}" "$<TARGET_FILE_DIR:RapidEditor>/rapidocrlite.dll"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                    "${CMAKE_CURRENT_SOURCE_DIR}/models/ocr"
-                    "$<TARGET_FILE_DIR:RapidEditor>/models/ocr"
-            COMMENT "Copying rapidocrlite.dll + models/ocr next to RapidEditor.exe")
-    else()
-        message(STATUS "rapidocrlite.dll not found; local OCR disabled (optional)")
-    endif()
-
     # Embed the app icon + version info as a native Windows resource so the
     # title bar / taskbar show the icon without shipping a separate file.
     set(RE_RC_OUT "${CMAKE_CURRENT_BINARY_DIR}/rapideditor.rc")
@@ -291,6 +275,8 @@ elseif(APPLE)
     target_link_libraries(RapidEditor PRIVATE ${COCOA_LIBRARY} ${WEBKIT_LIBRARY})
 
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # np_ocr.c calls dlopen() on POSIX for the runtime-loaded OCR engine.
+    target_link_libraries(RapidEditor PRIVATE ${CMAKE_DL_LIBS})
     if(RE_HAVE_WEBKITGTK)
         target_include_directories(RapidEditor PRIVATE ${WEBKITGTK_INCLUDE_DIRS})
         target_link_libraries(RapidEditor PRIVATE ${WEBKITGTK_LIBRARIES})
@@ -298,6 +284,44 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(RapidEditor PRIVATE ${WEBKITGTK_LDFLAGS_OTHER})
         message(STATUS "WebKitGTK found: HTML preview uses embedded WebKitGTK")
     endif()
+endif()
+
+# D1 本地 OCR（可选依赖，全平台）：把对应平台的 RapidOCRLite 动态库与打包
+# PP-OCRv6 模型拷到 exe 旁，np_ocr_open_bundled 运行时按同名查找。四个平台
+# 共用一份 C ABI 头（追加字段经 struct_size 兼容），只有库文件名/目录不同。
+# 缺件只是降级（np_ocr fail-closed），不阻断构建。
+if(WIN32)
+    set(RE_OCR_LIB "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/x64/rapidocrlite.dll")
+    set(RE_OCR_LIB_OUT "rapidocrlite.dll")
+elseif(APPLE)
+    if(CMAKE_OSX_ARCHITECTURES MATCHES "arm64" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "x86_64")
+        set(RE_OCR_LIB "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/macos_arm64/librapidocrlite.5.0.0.dylib")
+    else()
+        set(RE_OCR_LIB "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/macos_x86_64/librapidocrlite.5.0.0.dylib")
+    endif()
+    set(RE_OCR_LIB_OUT "librapidocrlite.5.0.0.dylib")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    # Android uses bionic libc and cannot load the glibc-linked .so; its
+    # np_ocr build stays fail-closed (see the __ANDROID__ guard below).
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
+        set(RE_OCR_LIB "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/linux_aarch64/librapidocrlite.so.5.0.0")
+    else()
+        set(RE_OCR_LIB "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/linux_x86_64/librapidocrlite.so.5.0.0")
+    endif()
+    set(RE_OCR_LIB_OUT "librapidocrlite.so.5.0.0")
+endif()
+
+if(RE_OCR_LIB AND EXISTS "${RE_OCR_LIB}")
+    add_custom_command(TARGET RapidEditor POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${RE_OCR_LIB}" "$<TARGET_FILE_DIR:RapidEditor>/${RE_OCR_LIB_OUT}"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+                "${CMAKE_CURRENT_SOURCE_DIR}/models/ocr"
+                "$<TARGET_FILE_DIR:RapidEditor>/models/ocr"
+        COMMENT "Copying ${RE_OCR_LIB_OUT} + models/ocr next to RapidEditor")
+    message(STATUS "Local OCR runtime: ${RE_OCR_LIB}")
+else()
+    message(STATUS "Local OCR runtime not found for this platform; OCR disabled (optional)")
 endif()
 
 set_target_properties(RapidEditor PROPERTIES OUTPUT_NAME "RapidEditor")

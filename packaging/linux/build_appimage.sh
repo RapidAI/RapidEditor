@@ -39,6 +39,18 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" \
 cp "$EXE" "$APPDIR/usr/bin/RapidEditor"
 chmod 755 "$APPDIR/usr/bin/RapidEditor"
 
+# D1 local OCR (optional): engine .so beside the exe and models next to it,
+# matching np_ocr_open_bundled's search layout. The AppRun script exports
+# LD_LIBRARY_PATH for usr/lib, but dlopen-by-absolute-path needs no rpath.
+OCR_LIB="$ROOT/vendor/rapidocrlite/linux_${ARCH}/librapidocrlite.so.5.0.0"
+if [ -f "$OCR_LIB" ] && [ -d "$ROOT/models/ocr" ]; then
+    cp "$OCR_LIB" "$APPDIR/usr/bin/"
+    cp -R "$ROOT/models/ocr" "$APPDIR/usr/bin/"
+    echo "==> Bundled local OCR: $(basename "$OCR_LIB") + models/ocr"
+else
+    echo "==> Local OCR runtime not bundled (optional; np_ocr degrades gracefully)."
+fi
+
 echo "==> Bundling runtime libraries ..."
 python3 "$HERE/bundle_libs.py" "$EXE" "$APPDIR/usr/lib"
 

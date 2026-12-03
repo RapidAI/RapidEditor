@@ -5,8 +5,8 @@
 #            (nine scenarios; the scrub-key case reads env X3_E2E_KEY).
 # - e2e_dcv: np_dcv plan -> real pandoc spawn -> render (skips when pandoc
 #            is not installed; set PANDOC_EXE to point at a specific exe).
-# - e2e_ocr: D1 local OCR -> real rapidocrlite.dll + bundled PP-OCRv6 models
-#            (skips when vendor/rapidocrlite is absent).
+# - e2e_ocr: D1 local OCR -> real RapidOCRLite platform library + bundled
+#            PP-OCRv6 models (skips when vendor/rapidocrlite is absent).
 #
 # -HardHeap: build the harnesses with the debug CRT + the same forced-include
 # heap guard run_tests.ps1 uses (whole-heap check on every alloc/free).
@@ -124,7 +124,7 @@ if ($LASTEXITCODE -ne 0) { Write-Host "E2E_DCV FAILED" -ForegroundColor Red; $fa
 Pop-Location
 
 # ---- run e2e_ocr against the bundled vendor dll + models ---------------
-Write-Host "== e2e_ocr (real rapidocrlite.dll + PP-OCRv6) ==" -ForegroundColor Cyan
+Write-Host "== e2e_ocr (real RapidOCRLite engine + PP-OCRv6) ==" -ForegroundColor Cyan
 Push-Location $repo   # harness locates vendor/ + models/ from the repo root
 & "$out\e2e_ocr.exe"
 if ($LASTEXITCODE -ne 0) { Write-Host "E2E_OCR FAILED" -ForegroundColor Red; $fail++ }

@@ -1,9 +1,10 @@
 /* np_ocr.c — RapidOCRLite C ABI 动态加载封装实现。
  *
- * 通过 LoadLibrary + GetProcAddress 绑定 rpocr_* 导出，不做链接期依赖；
- * #include vendor 头仅为取结构体布局与常量（RPOCR_NO_OPTIONS_INIT_MACRO
- * 关闭其内联宏，全部符号走函数指针）。引擎句柄销毁前必须先释放识别结果，
- * 顺序在 np_ocr_recognize_rgba 内保证。
+ * 运行时 dlopen/LoadLibrary 绑定 rpocr_* 导出，不做链接期依赖；include
+ * vendor 头仅为取结构体布局与常量（RPOCR_NO_OPTIONS_INIT_MACRO 关闭其内联
+ * 宏，全部符号走函数指针）。四个平台共用同一份 C ABI 头（追加字段经
+ * struct_size 兼容）；平台只影响库文件名、默认搜索目录与动态加载 API。
+ * 引擎句柄销毁前必须先释放识别结果，顺序在 np_ocr_recognize_rgba 内保证。
  */
 #include "np_ocr.h"
 
@@ -11,15 +12,97 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Local OCR ships as a Windows DLL (LoadLibrary/GetProcAddress), so the
- * engine backend is Windows-only. Other platforms still compile this module
- * (it is in the shared CMake source list) with a fail-closed stub; the
- * text renderer below stays available everywhere. */
-#if defined(_WIN32)
-#include <windows.h>
 #define RPOCR_NO_OPTIONS_INIT_MACRO
 #include "rapidocrlite/rapidocrlite.h"
+
+/* ---- 平台抽象：动态加载 + 可执行文件路径 + 文件名/分隔符 ---------------- */
+/* RapidOCRLite publishes C-ABI shared libs for Windows x64, macOS x86_64/
+ * arm64 and Linux x86_64/aarch64. Android has no ABI and stays fail-closed. */
+#if defined(__ANDROID__)
+#define NP_OCR_HAS_BACKEND 0
+#else
+#define NP_OCR_HAS_BACKEND 1
 #endif
+
+#if NP_OCR_HAS_BACKEND && defined(_WIN32)
+#include <windows.h>
+typedef HMODULE np_ocr_lib_t;
+#define NP_OCR_LIB_OPEN(path)   LoadLibraryA(path)
+#define NP_OCR_LIB_SYM(h, name) (void *)GetProcAddress((h), (name))
+#define NP_OCR_LIB_CLOSE(h)     FreeLibrary(h)
+#define NP_OCR_LIB_NAME         "rapidocrlite.dll"
+#define NP_OCR_LIB_SUBDIR       "vendor\\rapidocrlite\\x64"
+#define NP_OCR_SEP              '\\'
+#define NP_OCR_SEP_S            "\\"
+static bool np_ocr_exe_path(char *out, size_t cap)
+{
+    UINT n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+    return n > 0 && n < cap;
+}
+#elif NP_OCR_HAS_BACKEND && defined(__APPLE__)
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+typedef void *np_ocr_lib_t;
+#define NP_OCR_LIB_OPEN(path)   dlopen((path), RTLD_LAZY | RTLD_LOCAL)
+#define NP_OCR_LIB_SYM(h, name) dlsym((h), (name))
+#define NP_OCR_LIB_CLOSE(h)     dlclose(h)
+#define NP_OCR_LIB_NAME         "librapidocrlite.5.0.0.dylib"
+#if defined(__arm64__) || defined(__aarch64__)
+#define NP_OCR_LIB_SUBDIR       "vendor/rapidocrlite/macos_arm64"
+#else
+#define NP_OCR_LIB_SUBDIR       "vendor/rapidocrlite/macos_x86_64"
+#endif
+#define NP_OCR_SEP              '/'
+#define NP_OCR_SEP_S            "/"
+static bool np_ocr_exe_path(char *out, size_t cap)
+{
+    uint32_t n = (uint32_t)cap;
+    return _NSGetExecutablePath(out, &n) == 0;
+}
+#else  /* Linux / other POSIX with a published ABI */
+#include <dlfcn.h>
+#include <unistd.h>
+typedef void *np_ocr_lib_t;
+#define NP_OCR_LIB_OPEN(path)   dlopen((path), RTLD_LAZY | RTLD_LOCAL)
+#define NP_OCR_LIB_SYM(h, name) dlsym((h), (name))
+#define NP_OCR_LIB_CLOSE(h)     dlclose(h)
+#define NP_OCR_LIB_NAME         "librapidocrlite.so.5.0.0"
+#if defined(__aarch64__)
+#define NP_OCR_LIB_SUBDIR       "vendor/rapidocrlite/linux_aarch64"
+#elif defined(__loongarch64)
+#define NP_OCR_LIB_SUBDIR       "vendor/rapidocrlite/linux_loongarch64"
+#else
+#define NP_OCR_LIB_SUBDIR       "vendor/rapidocrlite/linux_x86_64"
+#endif
+#define NP_OCR_SEP              '/'
+#define NP_OCR_SEP_S            "/"
+static bool np_ocr_exe_path(char *out, size_t cap)
+{
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0 || (size_t)n >= cap) return false;
+    out[n] = 0;
+    return true;
+}
+#else  /* no published ABI (Android): placeholders unused by the stub below */
+typedef void *np_ocr_lib_t;
+#define NP_OCR_LIB_CLOSE(h) ((void)(h))
+#endif
+
+#if NP_OCR_HAS_BACKEND
+/* ---- 通用引擎实现 ------------------------------------------------------- */
+struct np_ocr_engine {
+    np_ocr_lib_t lib;
+    rpocr_ocr *ocr;
+    char errmsg[NP_OCR_ERRMSG_CAP];
+};
+
+typedef void (*fn_options_init_ex)(rpocr_options *, size_t);
+typedef rpocr_ocr *(*fn_create)(const char *, const char *, const char *,
+                                const rpocr_options *);
+typedef void (*fn_destroy)(rpocr_ocr *);
+typedef int (*fn_recognize)(rpocr_ocr *, const rpocr_image *, rpocr_result *);
+typedef void (*fn_result_free)(rpocr_result *);
+typedef const char *(*fn_last_error)(void);
 
 const char *np_ocr_status_name(np_ocr_status_t st)
 {
@@ -35,21 +118,6 @@ const char *np_ocr_status_name(np_ocr_status_t st)
     return "UNKNOWN";
 }
 
-#if defined(_WIN32)
-struct np_ocr_engine {
-    HMODULE dll;
-    rpocr_ocr *ocr;
-    char errmsg[NP_OCR_ERRMSG_CAP];
-};
-
-typedef void (*fn_options_init_ex)(rpocr_options *, size_t);
-typedef rpocr_ocr *(*fn_create)(const char *, const char *, const char *,
-                                const rpocr_options *);
-typedef void (*fn_destroy)(rpocr_ocr *);
-typedef int (*fn_recognize)(rpocr_ocr *, const rpocr_image *, rpocr_result *);
-typedef void (*fn_result_free)(rpocr_result *);
-typedef const char *(*fn_last_error)(void);
-
 const char *np_ocr_last_error(np_ocr_engine_t *e)
 {
     return e ? e->errmsg : "";
@@ -62,27 +130,31 @@ static void set_err(np_ocr_engine_t *e, const char *fmt, const char *detail)
              detail && detail[0] ? ": " : "", detail ? detail : "");
 }
 
-/* exe 同目录与其 vendor/rapidocrlite/x64/ 子目录，最后 CWD。 */
-static HMODULE load_default_dll(void)
+/* exe 同目录、exe/vendor/rapidocrlite/<platform>/、CWD 三处；dlopen 在
+ * POSIX 上还需要相对路径带 "./"，否则会按系统库搜索路径解析。 */
+static np_ocr_lib_t load_default_lib(void)
 {
-    char path[MAX_PATH];
-    char dir[MAX_PATH];
-    UINT n = GetModuleFileNameA(NULL, dir, (DWORD)sizeof dir);
-    if (n > 0 && n < sizeof dir) {
-        char *slash = strrchr(dir, '\\');
+    char path[1024];
+    char exe[1024];
+    if (np_ocr_exe_path(exe, sizeof exe)) {
+        char *slash = strrchr(exe, NP_OCR_SEP);
         if (slash) *slash = 0;
-        snprintf(path, sizeof path, "%s\\rapidocrlite.dll", dir);
-        HMODULE h = LoadLibraryA(path);
+        snprintf(path, sizeof path, "%s%s%s", exe, NP_OCR_SEP_S, NP_OCR_LIB_NAME);
+        np_ocr_lib_t h = NP_OCR_LIB_OPEN(path);
         if (h) return h;
-        snprintf(path, sizeof path,
-                 "%s\\vendor\\rapidocrlite\\x64\\rapidocrlite.dll", dir);
-        h = LoadLibraryA(path);
+        snprintf(path, sizeof path, "%s%s%s%s%s", exe, NP_OCR_SEP_S,
+                 NP_OCR_LIB_SUBDIR, NP_OCR_SEP_S, NP_OCR_LIB_NAME);
+        h = NP_OCR_LIB_OPEN(path);
         if (h) return h;
     }
-    return LoadLibraryA("rapidocrlite.dll");
+#if defined(_WIN32)
+    return NP_OCR_LIB_OPEN(NP_OCR_LIB_NAME);
+#else
+    return NP_OCR_LIB_OPEN("./" NP_OCR_LIB_NAME);
+#endif
 }
 
-np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
+np_ocr_engine_t *np_ocr_open(const char *lib_path, const char *det,
                              const char *rec, const char *dict,
                              np_ocr_status_t *err)
 {
@@ -95,10 +167,11 @@ np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
     np_ocr_engine_t *e = (np_ocr_engine_t *)calloc(1, sizeof *e);
     if (!e) { if (err) *err = NP_OCR_ERR_NOMEM; return NULL; }
 
-    e->dll = dll_path && dll_path[0] ? LoadLibraryA(dll_path) : load_default_dll();
-    if (!e->dll) {
-        set_err(e, "rapidocrlite.dll 加载失败",
-                dll_path && dll_path[0] ? dll_path : "(默认搜索路径)");
+    e->lib = lib_path && lib_path[0] ? NP_OCR_LIB_OPEN(lib_path)
+                                     : load_default_lib();
+    if (!e->lib) {
+        set_err(e, NP_OCR_LIB_NAME " 加载失败",
+                lib_path && lib_path[0] ? lib_path : "(默认搜索路径)");
         if (err) *err = NP_OCR_ERR_BACKEND;
         free(e);
         return NULL;
@@ -106,19 +179,19 @@ np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
 
     /* 全部导出绑定；缺一个即视为后端不可用（fail-closed）。 */
     fn_options_init_ex p_init =
-        (fn_options_init_ex)(void *)GetProcAddress(e->dll, "rpocr_options_init_ex");
-    fn_create p_create = (fn_create)(void *)GetProcAddress(e->dll, "rpocr_create");
-    fn_destroy p_destroy = (fn_destroy)(void *)GetProcAddress(e->dll, "rpocr_destroy");
+        (fn_options_init_ex)NP_OCR_LIB_SYM(e->lib, "rpocr_options_init_ex");
+    fn_create p_create = (fn_create)NP_OCR_LIB_SYM(e->lib, "rpocr_create");
+    fn_destroy p_destroy = (fn_destroy)NP_OCR_LIB_SYM(e->lib, "rpocr_destroy");
     fn_recognize p_rec =
-        (fn_recognize)(void *)GetProcAddress(e->dll, "rpocr_recognize");
+        (fn_recognize)NP_OCR_LIB_SYM(e->lib, "rpocr_recognize");
     fn_result_free p_free =
-        (fn_result_free)(void *)GetProcAddress(e->dll, "rpocr_result_free");
+        (fn_result_free)NP_OCR_LIB_SYM(e->lib, "rpocr_result_free");
     fn_last_error p_last =
-        (fn_last_error)(void *)GetProcAddress(e->dll, "rpocr_last_error");
+        (fn_last_error)NP_OCR_LIB_SYM(e->lib, "rpocr_last_error");
     if (!p_init || !p_create || !p_destroy || !p_rec || !p_free || !p_last) {
-        set_err(e, "DLL 导出不完整", "rpocr_*");
+        set_err(e, "引擎导出不完整", "rpocr_*");
         if (err) *err = NP_OCR_ERR_BACKEND;
-        FreeLibrary(e->dll);
+        NP_OCR_LIB_CLOSE(e->lib);
         free(e);
         return NULL;
     }
@@ -128,9 +201,9 @@ np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
     p_init(&opt, sizeof opt);
     e->ocr = p_create(det, rec, dict, &opt);
     if (!e->ocr) {
-        set_err(e, "OCR 引擎创建失败", p_last());
+        set_err(e, "OCR 引擎创建失败", p_last ? p_last() : NULL);
         if (err) *err = NP_OCR_ERR_MODEL;
-        FreeLibrary(e->dll);
+        NP_OCR_LIB_CLOSE(e->lib);
         free(e);
         return NULL;
     }
@@ -142,10 +215,10 @@ void np_ocr_close(np_ocr_engine_t *e)
     if (!e) return;
     if (e->ocr) {
         fn_destroy p_destroy =
-            (fn_destroy)(void *)GetProcAddress(e->dll, "rpocr_destroy");
+            (fn_destroy)NP_OCR_LIB_SYM(e->lib, "rpocr_destroy");
         if (p_destroy) p_destroy(e->ocr);
     }
-    if (e->dll) FreeLibrary(e->dll);
+    if (e->lib) NP_OCR_LIB_CLOSE(e->lib);
     free(e);
 }
 
@@ -175,12 +248,14 @@ np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
         return NP_OCR_ERR_ARG;
     }
 
-    fn_recognize p_rec = (fn_recognize)(void *)GetProcAddress(e->dll, "rpocr_recognize");
+    fn_recognize p_rec =
+        (fn_recognize)NP_OCR_LIB_SYM(e->lib, "rpocr_recognize");
     fn_result_free p_free =
-        (fn_result_free)(void *)GetProcAddress(e->dll, "rpocr_result_free");
-    fn_last_error p_last = (fn_last_error)(void *)GetProcAddress(e->dll, "rpocr_last_error");
+        (fn_result_free)NP_OCR_LIB_SYM(e->lib, "rpocr_result_free");
+    fn_last_error p_last =
+        (fn_last_error)NP_OCR_LIB_SYM(e->lib, "rpocr_last_error");
     if (!p_rec || !p_free || !p_last) {
-        set_err(e, "DLL 导出不完整", "rpocr_recognize");
+        set_err(e, "引擎导出不完整", "rpocr_recognize");
         return NP_OCR_ERR_BACKEND;
     }
 
@@ -203,7 +278,7 @@ np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
     int rc = p_rec(e->ocr, &im, &res);
     free(rgb);
     if (rc != RPOCR_OK) {
-        set_err(e, "识别失败", p_last());
+        set_err(e, "识别失败", p_last ? p_last() : NULL);
         return NP_OCR_ERR_RECOGNIZE;
     }
 
@@ -217,19 +292,76 @@ np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
     return st;
 }
 
-#else  /* !_WIN32 — no local OCR runtime on this platform */
+/* ---- 打包布局发现：exe 同目录 + 开发树向上 4 层 ------------------------ */
+static bool np_ocr_file_exists(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+np_ocr_engine_t *np_ocr_open_bundled(const char *exe_path, np_ocr_status_t *err)
+{
+    char dir[1200], det[1200], rec[1200], dict[1200], lib[1200];
+    if (err) *err = NP_OCR_ERR_BACKEND;
+    if (!exe_path || !exe_path[0]) {
+        if (!np_ocr_exe_path(dir, sizeof dir)) return NULL;
+    } else {
+        snprintf(dir, sizeof dir, "%s", exe_path);
+    }
+    size_t len = strlen(dir);
+    if (len == 0 || len >= sizeof dir) return NULL;
+    /* exe_path 允许是目录或可执行文件路径。 */
+    if (dir[len - 1] != NP_OCR_SEP) {
+        char *slash = strrchr(dir, NP_OCR_SEP);
+        if (slash) *slash = 0;
+    }
+
+    for (int level = 0; level <= 4; level++) {
+        snprintf(det,  sizeof det,  "%s%smodels%socr%sPP-OCRv6_det_small.onnx",
+                 dir, NP_OCR_SEP_S, NP_OCR_SEP_S, NP_OCR_SEP_S);
+        snprintf(rec,  sizeof rec,  "%s%smodels%socr%sPP-OCRv6_rec_small.onnx",
+                 dir, NP_OCR_SEP_S, NP_OCR_SEP_S, NP_OCR_SEP_S);
+        snprintf(dict, sizeof dict, "%s%smodels%socr%sPP-OCRv6_dict.txt",
+                 dir, NP_OCR_SEP_S, NP_OCR_SEP_S, NP_OCR_SEP_S);
+        if (np_ocr_file_exists(det)) {
+            /* 打包布局：库与 exe 同目录；开发树：vendor/<platform>/。 */
+            snprintf(lib, sizeof lib, "%s%s%s", dir, NP_OCR_SEP_S, NP_OCR_LIB_NAME);
+            if (!np_ocr_file_exists(lib))
+                snprintf(lib, sizeof lib, "%s%s%s%s%s", dir, NP_OCR_SEP_S,
+                         NP_OCR_LIB_SUBDIR, NP_OCR_SEP_S, NP_OCR_LIB_NAME);
+            return np_ocr_open(lib, det, rec, dict, err);
+        }
+        char *slash = strrchr(dir, NP_OCR_SEP);
+        if (!slash) break;
+        *slash = 0;
+    }
+    return NULL;
+}
+
+#else  /* !NP_OCR_HAS_BACKEND — Android: no published RapidOCRLite ABI */
+struct np_ocr_engine { int unused; };
 
 const char *np_ocr_last_error(np_ocr_engine_t *e)
 {
     (void)e;
-    return "本地 OCR 仅支持 Windows";
+    return "本地 OCR 在当前平台不可用";
 }
 
-np_ocr_engine_t *np_ocr_open(const char *dll_path, const char *det,
+np_ocr_engine_t *np_ocr_open(const char *lib_path, const char *det,
                              const char *rec, const char *dict,
                              np_ocr_status_t *err)
 {
-    (void)dll_path; (void)det; (void)rec; (void)dict;
+    (void)lib_path; (void)det; (void)rec; (void)dict;
+    if (err) *err = NP_OCR_ERR_BACKEND;
+    return NULL;
+}
+
+np_ocr_engine_t *np_ocr_open_bundled(const char *exe_path,
+                                     np_ocr_status_t *err)
+{
+    (void)exe_path;
     if (err) *err = NP_OCR_ERR_BACKEND;
     return NULL;
 }
@@ -244,8 +376,7 @@ np_ocr_status_t np_ocr_recognize_rgba(np_ocr_engine_t *e,
     if (out_n) *out_n = 0;
     return NP_OCR_ERR_BACKEND;
 }
-
-#endif  /* _WIN32 */
+#endif  /* NP_OCR_HAS_BACKEND */
 
 bool np_ocr_render_note(const np_ocr_line_t *lines, int n,
                         char *out, size_t ocap)

@@ -14814,48 +14814,12 @@ static np_ocr_engine_t *np_mm_ocr_get(notepad *a)
 {
     if (!a || a->mm_ocr_failed) return NULL;
     if (a->mm_ocr) return a->mm_ocr;
-#if !defined(_WIN32)
-    /* Local OCR is a Windows DLL; np_ocr_open() on other platforms is a
-     * fail-closed stub. Mark failed once and skip all Windows-only paths. */
-    a->mm_ocr_failed = true;
-    return NULL;
-#else
-    char exe_dir[MAX_PATH], dll[MAX_PATH], det[MAX_PATH], rec[MAX_PATH];
-    char dict[MAX_PATH];
-    UINT n = GetModuleFileNameA(NULL, exe_dir, (DWORD)sizeof exe_dir);
-    if (n == 0 || n >= sizeof exe_dir) { a->mm_ocr_failed = true; return NULL; }
-    char *slash = strrchr(exe_dir, '\\');
-    if (slash) *slash = 0;
-    snprintf(dll, sizeof dll, "%s\\vendor\\rapidocrlite\\x64\\rapidocrlite.dll",
-             exe_dir);
-    snprintf(det, sizeof det, "%s\\models\\ocr\\PP-OCRv6_det_small.onnx", exe_dir);
-    snprintf(rec, sizeof rec, "%s\\models\\ocr\\PP-OCRv6_rec_small.onnx", exe_dir);
-    snprintf(dict, sizeof dict, "%s\\models\\ocr\\PP-OCRv6_dict.txt", exe_dir);
-    /* 开发树直接从仓库根跑时 exe_dir 即 build 子目录，向上找仓库根。 */
-    if (GetFileAttributesA(det) == INVALID_FILE_ATTRIBUTES) {
-        char root[MAX_PATH];
-        snprintf(root, sizeof root, "%s", exe_dir);
-        for (int i = 0; i < 4; i++) {
-            char *s = strrchr(root, '\\');
-            if (!s) break;
-            *s = 0;
-            snprintf(det, sizeof det, "%s\\models\\ocr\\PP-OCRv6_det_small.onnx", root);
-            if (GetFileAttributesA(det) != INVALID_FILE_ATTRIBUTES) {
-                snprintf(rec, sizeof rec,
-                         "%s\\models\\ocr\\PP-OCRv6_rec_small.onnx", root);
-                snprintf(dict, sizeof dict,
-                         "%s\\models\\ocr\\PP-OCRv6_dict.txt", root);
-                snprintf(dll, sizeof dll,
-                         "%s\\vendor\\rapidocrlite\\x64\\rapidocrlite.dll", root);
-                break;
-            }
-        }
-    }
+    /* 四平台统一：库名/模型布局/向上找仓库根都由 np_ocr_open_bundled 处理，
+     * 缺件 fail-closed，本会话不再重试。 */
     np_ocr_status_t st;
-    a->mm_ocr = np_ocr_open(dll, det, rec, dict, &st);
+    a->mm_ocr = np_ocr_open_bundled(NULL, &st);
     if (!a->mm_ocr) a->mm_ocr_failed = true;
     return a->mm_ocr;
-#endif  /* _WIN32 */
 }
 
 static void np_mm_ocr_shutdown(notepad *a)
@@ -14876,7 +14840,7 @@ static void np_mm_ocr_run(notepad *a, const np_mm_item_t *sel)
     np_ocr_engine_t *e = np_mm_ocr_get(a);
     if (!e) {
         np_toast(a, "本地 OCR 不可用",
-                 "rapidocrlite.dll 或打包模型缺失（可选依赖，像素摘要仍有效）",
+                 "OCR 运行时或打包模型缺失（可选依赖，像素摘要仍有效）",
                  CUI_TONE_WARNING);
         return;
     }

@@ -52,6 +52,37 @@ mkdir -p "$APP/MacOS" "$APP/Resources" "$SERVICES" "$ROOT/dist"
 
 cp "$EXE" "$APP/MacOS/RapidEditor"
 chmod 755 "$APP/MacOS/RapidEditor"
+
+# D1 local OCR (optional): bundle the C-ABI engine next to the executable and
+# the PP-OCRv6 models under Contents/MacOS/models/ocr (next to the executable,
+# matching np_ocr_open_bundled's search layout). No rpath hacks needed. For a
+# universal pkg, lipo the two single-arch dylibs into one fat library.
+OCR_LIB=""
+case "$MODE" in
+    universal)
+        X86="$ROOT/vendor/rapidocrlite/macos_x86_64/librapidocrlite.5.0.0.dylib"
+        ARM="$ROOT/vendor/rapidocrlite/macos_arm64/librapidocrlite.5.0.0.dylib"
+        if [ -f "$X86" ] && [ -f "$ARM" ]; then
+            lipo -create "$X86" "$ARM" -o "$APP/MacOS/librapidocrlite.5.0.0.dylib"
+            OCR_LIB="$APP/MacOS/librapidocrlite.5.0.0.dylib"
+        fi
+        ;;
+    arm64|auto)
+        SRC="$ROOT/vendor/rapidocrlite/macos_arm64/librapidocrlite.5.0.0.dylib"
+        [ -f "$SRC" ] && { cp "$SRC" "$APP/MacOS/"; OCR_LIB="$APP/MacOS/librapidocrlite.5.0.0.dylib"; }
+        ;;
+    x86_64)
+        SRC="$ROOT/vendor/rapidocrlite/macos_x86_64/librapidocrlite.5.0.0.dylib"
+        [ -f "$SRC" ] && { cp "$SRC" "$APP/MacOS/"; OCR_LIB="$APP/MacOS/librapidocrlite.5.0.0.dylib"; }
+        ;;
+esac
+if [ -n "$OCR_LIB" ] && [ -d "$ROOT/models/ocr" ]; then
+    cp -R "$ROOT/models/ocr" "$APP/MacOS/"
+    echo "==> Bundled local OCR: $(lipo -archs "$OCR_LIB" 2>/dev/null || echo unknown) dylib + models/ocr"
+else
+    echo "==> Local OCR runtime not bundled (optional; np_ocr degrades gracefully)."
+fi
+
 cp "$ROOT/assets/rapideditor.icns" "$APP/Resources/rapideditor.icns"
 sed "s/__VERSION__/$VERSION/g" "$HERE/Info.plist.in" > "$APP/Info.plist"
 /usr/bin/plutil -lint "$APP/Info.plist" >/dev/null
