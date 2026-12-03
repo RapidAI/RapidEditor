@@ -1,9 +1,13 @@
 package com.rapidaire.rapideditor;
 
 import android.app.Activity;
+import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.PointerIcon;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import org.libsdl.app.SDLActivity;
 
@@ -19,6 +23,43 @@ import org.libsdl.app.SDLActivity;
  * through SDL_StartTextInput.
  */
 public class MainActivity extends SDLActivity {
+    /**
+     * Gesture-nav back goes to onBackPressed / OnBackInvokedCallback on the
+     * Android UI thread and never becomes an SDL event.  Forward it to the
+     * editor so it can dismiss dialogs and offer the unsaved-work prompt
+     * instead of letting Activity.finish() kill the native thread.
+     */
+    public static native void requestBackFromAndroid();
+
+    private void requestBackFromNative() {
+        try {
+            requestBackFromAndroid();
+        } catch (UnsatisfiedLinkError e) {
+            // Older native library: keep the platform's default behaviour.
+            if (!isFinishing()) super.onBackPressed();
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            MainActivity.this.requestBackFromNative();
+                        }
+                    });
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        requestBackFromNative();
+    }
+
     @Override
     protected String[] getLibraries() {
         // libRapidEditor.so exports SDL_main; SDL2's activity dlopens it and

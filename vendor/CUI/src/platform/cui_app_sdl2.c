@@ -29,7 +29,21 @@ typedef struct {
     Uint32 tdown_ms;
     float tdown_x, tdown_y;   /* first finger down pos, logical pts */
     bool ime_seen;    /* a focused text field asked for IME this frame */
+    /* Left-edge back swipe: touch-only pads have no system back gesture, so a
+     * quick swipe in from the left edge is delivered as CUI_KEY_BACK. */
+    bool edge_armed;
+    float edge_x, edge_y;
+    Uint32 edge_ms, last_back_ms;
 } cui__sdl;
+
+/* Back swipe thresholds in logical points.  The edge zone is deliberately
+ * narrow (a 2x-density pad sees 28pts as 56 raw px) so text selection and
+ * sidebar drags are never hijacked. */
+#define CUI__BACK_EDGE_PT  28.0f
+#define CUI__BACK_TRAVEL_PT 56.0f
+#define CUI__BACK_SLOP_PT  80.0f
+#define CUI__BACK_MAX_MS   800U
+#define CUI__BACK_DEBOUNCE_MS 400U
 
 static cui__sdl *cui__s(cui_app *app) { return app->plat; }
 
@@ -324,6 +338,7 @@ static cui_key cui__sdl_key(SDL_Keycode k) {
     case SDLK_PERIOD: return CUI_KEY_PERIOD;
     case SDLK_SLASH: return CUI_KEY_SLASH;
     case SDLK_BACKSLASH: return CUI_KEY_BACKSLASH;
+    case SDLK_AC_BACK: return CUI_KEY_BACK;
     default: return CUI_KEY_NONE;
     }
 }
@@ -451,16 +466,39 @@ static void cui__sdl_event(cui_app *app, SDL_Event *e) {
                 s->twheel = false;
                 s->tdown_ms = SDL_GetTicks();
                 cui__finger_pts(s, e->tfinger.x, e->tfinger.y, &s->tdown_x, &s->tdown_y);
+                /* A press in the left edge strip may become a back swipe. */
+                s->edge_armed = s->tdown_x <= CUI__BACK_EDGE_PT;
+                s->edge_x = s->tdown_x;
+                s->edge_y = s->tdown_y;
+                s->edge_ms = s->tdown_ms;
             } else {
                 s->tmaybe = false;   /* second finger: two-finger pan takes over */
+                s->edge_armed = false;
             }
         }
         if (e->type == SDL_FINGERUP) {
             int i = cui__touch_slot(s, e->tfinger.fingerId, false);
             if (i >= 0) { s->tid[i] = s->tid[--s->ntouch]; s->tpx[i] = s->tpx[s->ntouch]; s->tpy[i] = s->tpy[s->ntouch]; }
             if (s->ntouch < 2) s->tscroll = false;
-            if (s->ntouch == 0) { s->tmaybe = false; s->twheel = false; }
+            if (s->ntouch == 0) { s->tmaybe = false; s->twheel = false; s->edge_armed = false; }
         } else {
+            if (s->edge_armed && s->ntouch == 1 && e->type == SDL_FINGERMOTION) {
+                float fx, fy;
+                cui__finger_pts(s, e->tfinger.x, e->tfinger.y, &fx, &fy);
+                float dx = fx - s->edge_x, dy = fy - s->edge_y;
+                Uint32 dt = SDL_GetTicks() - s->edge_ms;
+                if (dy < 0) dy = -dy;
+                if (dx > CUI__BACK_TRAVEL_PT && dy < CUI__BACK_SLOP_PT && dt <= CUI__BACK_MAX_MS) {
+                    s->edge_armed = false;
+                    s->tmaybe = false;
+                    s->last_back_ms = SDL_GetTicks();
+                    cui__touch_drop_drag(app, s);   /* no drag-selection on the way out */
+                    cui_input_key(ui, CUI_KEY_BACK, true, 0);
+                    cui_input_key(ui, CUI_KEY_BACK, false, 0);
+                } else if (dx < -CUI__BACK_EDGE_PT || dy > CUI__BACK_SLOP_PT || dt > CUI__BACK_MAX_MS) {
+                    s->edge_armed = false;          /* ordinary drag / scroll */
+                }
+            }
             /* classify a single-finger gesture: a fast, near-vertical flick
              * with a fixed x is the emulators' mouse-wheel mapping, not a
              * drag selection.  Thresholds in logical points, measured from
@@ -486,6 +524,13 @@ static void cui__sdl_event(cui_app *app, SDL_Event *e) {
     }
     case SDL_KEYDOWN: case SDL_KEYUP: {
         cui_key k = cui__sdl_key(e->key.keysym.sym);
+        /* A touch swipe and the system's own back key can arrive for the same
+         * physical gesture.  One back action per short window is enough. */
+        if (e->type == SDL_KEYDOWN && k == CUI_KEY_BACK) {
+            Uint32 now = SDL_GetTicks();
+            if (s->last_back_ms && now - s->last_back_ms < CUI__BACK_DEBOUNCE_MS) break;
+            s->last_back_ms = now;
+        }
         cui_input_key(ui, k, e->type == SDL_KEYDOWN, cui__sdl_mods(e->key.keysym.mod));
         break;
     }

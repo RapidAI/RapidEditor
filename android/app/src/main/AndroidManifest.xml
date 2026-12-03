@@ -39,6 +39,7 @@
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"
             android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="true"
             android:exported="true"
             android:resizeableActivity="true"
             android:screenOrientation="sensorLandscape"

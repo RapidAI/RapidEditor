@@ -10,6 +10,8 @@
 #ifndef NP_UPDATER_H
 #define NP_UPDATER_H
 
+#include <stdbool.h>
+
 /* check states */
 enum {
     NP_UPD_IDLE = 0,     /* nothing started */
@@ -51,8 +53,10 @@ int         np_updater_dl_progress(void);   /* 0..100 */
 const char *np_updater_dl_error(void);
 
 /* Install: hands the APK to Android's installer, or launches the downloaded
- * desktop installer. np_updater_open_folder() (desktop only) reveals it. */
-void np_updater_install(void);
+ * desktop installer. Returns false if the installer could not be launched
+ * (error text is in np_updater_dl_error()). np_updater_open_folder() (desktop
+ * only) reveals the downloaded file. */
+bool np_updater_install(void);
 void np_updater_open_folder(void);
 
 #endif /* NP_UPDATER_H */

@@ -204,19 +204,20 @@ int np_updater_dl_progress(void) {
 
 const char *np_updater_dl_error(void) { return upd.dl_err; }
 
-void np_updater_install(void) {
+bool np_updater_install(void) {
     JNIEnv *env = upd_env();
-    if (!env) return;
+    if (!env) return false;
     jclass cls = upd_class(env);
-    if (!cls) return;
+    if (!cls) return false;
     jmethodID m = upd_static(env, cls, "installApk", "(Ljava/lang/String;)V");
-    if (!m) return;
+    if (!m) return false;
     const char *base = SDL_AndroidGetInternalStoragePath();
     char dest[1024];
     snprintf(dest, sizeof dest, "%s/update.apk", base ? base : "/data/local");
     jstring jdst = (*env)->NewStringUTF(env, dest);
     (*env)->CallStaticVoidMethod(env, cls, m, jdst);
     (*env)->DeleteLocalRef(env, jdst);
+    return true;
 }
 
 void np_updater_open_folder(void) {}  /* Android installs from app storage */
@@ -511,27 +512,35 @@ static const char *pc_shell_path(const char *path) {
     return q;
 }
 
-void np_updater_install(void) {
-    if (!pc.dest[0]) return;
+bool np_updater_install(void) {
+    if (!pc.dest[0]) return false;
     struct stat st;
-    if (stat(pc.dest, &st) != 0) return;
+    if (stat(pc.dest, &st) != 0) return false;
+    bool ok = true;
 #if defined(_WIN32)
     WCHAR w[2048];
     MultiByteToWideChar(CP_UTF8, 0, pc.dest, -1, w, 2048);
-    if ((intptr_t)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL) <= 32)
+    if ((intptr_t)ShellExecuteW(NULL, L"open", w, NULL, NULL, SW_SHOWNORMAL) <= 32) {
         snprintf(pc.dl_err, sizeof pc.dl_err, "无法启动安装包（可能被系统拦截）");
+        ok = false;
+    }
 #elif defined(__APPLE__)
     char cmd[3072];
     snprintf(cmd, sizeof cmd, "open %s", pc_shell_path(pc.dest));
-    if (system(cmd) != 0)
+    if (system(cmd) != 0) {
         snprintf(pc.dl_err, sizeof pc.dl_err, "无法打开安装包");
+        ok = false;
+    }
 #else
     chmod(pc.dest, 0755);
     char cmd[3072];
     snprintf(cmd, sizeof cmd, "xdg-open %s", pc_shell_path(pc.dest));
-    if (system(cmd) != 0)
+    if (system(cmd) != 0) {
         snprintf(pc.dl_err, sizeof pc.dl_err, "无法打开安装包，请在下载目录中手动运行");
+        ok = false;
+    }
 #endif
+    return ok;
 }
 
 void np_updater_open_folder(void) {
