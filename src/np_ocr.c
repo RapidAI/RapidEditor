@@ -63,7 +63,7 @@ static bool np_ocr_exe_path(char *out, size_t cap)
     uint32_t n = (uint32_t)cap;
     return _NSGetExecutablePath(out, &n) == 0;
 }
-#else  /* Linux / other POSIX with a published ABI */
+#elif NP_OCR_HAS_BACKEND  /* Linux / other POSIX with a published ABI */
 #include <dlfcn.h>
 #include <unistd.h>
 typedef void *np_ocr_lib_t;
