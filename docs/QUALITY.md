@@ -3,11 +3,27 @@
 本文说明仓库的三层质量防线、一键门禁入口，以及各层已知的方法论陷阱（均来自实际
 排障，写在注释里容易丢，集中记录在此）。
 
+## 发版前预检（强制）
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\preflight_release.ps1
+```
+
+v1.3.13 连删三次 tag 的根因不是发版 commit：调用点已提交、配套声明留在未提交的
+工作树，本地增量构建察觉不到缺口。**推 tag 前必须跑上面的预检**：它把 `HEAD`
+用 `git archive` 导出到临时目录，在干净树上跑 configure + 全量构建 + 单测 + E2E，
+任何一个阶段失败都直接拒绝打 tag。`-Quick` 跳过 E2E（离线 / 无 pandoc 时用），
+`-Ref v1.3.13` 可验证已有 tag。
+
+CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步骤失败时
+会把错误行写成 Actions annotations（`::error::`），匿名读 `/check-runs/{id}/annotations`
+即可拿到编译错误，不必再临时改 workflow。
+
 ## 总览
 
 | 层 | 入口 | 检测什么 | 典型战果 |
 |---|---|---|---|
-| 功能回归 | `scripts/run_tests.ps1` | 80 个独立构建的单元套件（每套件数十至上百断言） | X3 终态语义误标、pandoc 3.x 格式名 |
+| 功能回归 | `scripts/run_tests.ps1` | 81 个独立构建的单元套件（每套件数十至上百断言） | X3 终态语义误标、pandoc 3.x 格式名 |
 | 动态堆检查 | 同上 `-HardHeap` / `-PageHeap` | 越界写、野 free、双重释放（运行时触发才报） | `np_net_request_win` buf 未初始化 |
 | 静态路径分析 | `cl /analyze`（手工，见下） | 「条件恰好走到边界才触发」的无感缺陷 | `sem_answer` 1 字节越界、预览服务器无上界 fread |
 | 进程级 E2E | `scripts/run_e2e.ps1` | 真实 WinHTTP / 真实 spawn pandoc 的端到端行为 | mock 401/429/5xx→状态映射、密钥 scrub |
@@ -19,7 +35,7 @@
 powershell -ExecutionPolicy Bypass -File scripts\quality_gate.ps1 [-HardHeap]
 ```
 
-三阶段：ninja 构建（自动发现 MSVC/SDK 环境）→ 80 套件回归 → 进程级 E2E。
+三阶段：ninja 构建（自动发现 MSVC/SDK 环境）→ 81 套件回归 → 进程级 E2E。
 任一阶段失败即退出非零；`-HardHeap` 透传给两个 runner。
 
 ## 单元回归 run_tests.ps1

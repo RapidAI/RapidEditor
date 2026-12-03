@@ -105,16 +105,30 @@ jobs:
           arch: x64
 
       - name: Build x64 payload (MSVC)
+        id: build_x64
         shell: pwsh
         run: |
           cmake -S . -B build-win-x64 -G Ninja -DRE_TARGET_ARCH=x64 `
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-win-x64 --parallel
+            -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath x64-build.log
+          cmake --build build-win-x64 --parallel 2>&1 | Tee-Object -FilePath x64-build.log -Append
           if (-not (Test-Path 'build-win-x64/RapidEditor.exe')) {
             throw 'x64 build did not produce RapidEditor.exe'
           }
           if (-not (Test-Path 'build-win-x64/WebView2Loader.dll')) {
             throw 'x64 build did not stage WebView2Loader.dll'
+          }
+
+      # Keep diagnostics queryable through the annotations API even on a
+      # tag run: v1.3.13 needed three tag deletions because the build log
+      # body could not be fetched anonymously. Failures are cheap to retry
+      # only when the compiler error is visible from the outside.
+      - name: Annotate x64 build errors
+        if: failure() && steps.build_x64.outcome == 'failure'
+        shell: pwsh
+        run: |
+          if (Test-Path x64-build.log) {
+            Get-Content x64-build.log | Select-String -Pattern 'error|fatal|FAILED' |
+              Select-Object -Last 25 | ForEach-Object { Write-Output "::error::$($_.Line)" }
           }
 
       - name: Set up MSVC ARM64 (cross)
@@ -128,10 +142,19 @@ jobs:
         shell: pwsh
         run: |
           cmake -S . -B build-win-arm64 -G Ninja -DRE_TARGET_ARCH=arm64 `
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-win-arm64 --parallel
+            -DCMAKE_BUILD_TYPE=Release 2>&1 | Tee-Object -FilePath arm64-build.log
+          cmake --build build-win-arm64 --parallel 2>&1 | Tee-Object -FilePath arm64-build.log -Append
           if (-not (Test-Path 'build-win-arm64/RapidEditor.exe')) {
             throw 'arm64 build did not produce RapidEditor.exe'
+          }
+
+      - name: Annotate ARM64 build errors
+        if: steps.arm64.outcome == 'failure'
+        shell: pwsh
+        run: |
+          if (Test-Path arm64-build.log) {
+            Get-Content arm64-build.log | Select-String -Pattern 'error|fatal|FAILED' |
+              Select-Object -Last 25 | ForEach-Object { Write-Output "::error::$($_.Line)" }
           }
 
       - name: Create NSIS installers
@@ -165,9 +188,19 @@ jobs:
       - name: Ensure Ninja
         run: command -v ninja >/dev/null 2>&1 || brew install ninja
       - name: Build universal .pkg
+        id: build_pkg
         run: |
-          bash packaging/macos/build_pkg.sh "$VERSION" universal
+          set -o pipefail
+          bash packaging/macos/build_pkg.sh "$VERSION" universal 2>&1 | tee macos-build.log
           ls -lh dist/*.pkg
+      - name: Annotate macOS build errors
+        if: failure() && steps.build_pkg.outcome == 'failure'
+        run: |
+          if [ -f macos-build.log ]; then
+            grep -iE 'error|fatal|failed' macos-build.log | tail -25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-macos
@@ -200,7 +233,18 @@ jobs:
             libxinerama-dev libxi-dev squashfs-tools curl \
             libgtk-3-dev libwebkit2gtk-4.1-dev
       - name: Build AppImage
-        run: bash packaging/linux/build_appimage.sh "$VERSION"
+        id: build_appimage
+        run: |
+          set -o pipefail
+          bash packaging/linux/build_appimage.sh "$VERSION" 2>&1 | tee linux-build.log
+      - name: Annotate Linux build errors
+        if: failure() && steps.build_appimage.outcome == 'failure'
+        run: |
+          if [ -f linux-build.log ]; then
+            grep -iE 'error|fatal|failed' linux-build.log | tail -25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-linux-${{ matrix.arch }}
@@ -244,12 +288,22 @@ jobs:
           tar -xzf /tmp/sdl2.tar.gz -C "$RUNNER_TEMP/sdl2" --strip-components=1
           echo "RE_SDL2_SOURCE=$RUNNER_TEMP/sdl2" >> "$GITHUB_ENV"
       - name: Build signed APK (${{ matrix.abi }})
+        id: build_apk
         run: |
+          set -o pipefail
           cd android
-          gradle assembleRelease -PRE_VERSION="$VERSION" -PRE_ABIS="$RE_ABI" -PRE_SDL2_SOURCE="$RE_SDL2_SOURCE"
+          gradle assembleRelease -PRE_VERSION="$VERSION" -PRE_ABIS="$RE_ABI" -PRE_SDL2_SOURCE="$RE_SDL2_SOURCE" 2>&1 | tee ../android-build.log
           mkdir -p ../dist
           cp app/build/outputs/apk/release/app-release.apk \
              ../dist/RapidEditor-${VERSION}-android-${RE_ASSET}.apk
+      - name: Annotate Android build errors
+        if: failure() && steps.build_apk.outcome == 'failure'
+        run: |
+          if [ -f android-build.log ]; then
+            grep -iE 'error|fatal|failed' android-build.log | tail -25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-android-${{ matrix.abi }}
