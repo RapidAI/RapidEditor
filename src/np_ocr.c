@@ -92,6 +92,21 @@ typedef void *np_ocr_lib_t;
 #define NP_OCR_LIB_CLOSE(h) ((void)(h))
 #endif
 
+/* Status names are platform-independent and needed by every caller. */
+const char *np_ocr_status_name(np_ocr_status_t st)
+{
+    switch (st) {
+    case NP_OCR_OK:            return "OK";
+    case NP_OCR_ERR_ARG:       return "ERR_ARG";
+    case NP_OCR_ERR_BACKEND:   return "ERR_BACKEND";
+    case NP_OCR_ERR_MODEL:     return "ERR_MODEL";
+    case NP_OCR_ERR_NOMEM:     return "ERR_NOMEM";
+    case NP_OCR_ERR_RECOGNIZE: return "ERR_RECOGNIZE";
+    case NP_OCR_ERR_CAP:       return "ERR_CAP";
+    }
+    return "UNKNOWN";
+}
+
 #if NP_OCR_HAS_BACKEND
 /* ---- 通用引擎实现 ------------------------------------------------------- */
 struct np_ocr_engine {
@@ -107,20 +122,6 @@ typedef void (*fn_destroy)(rpocr_ocr *);
 typedef int (*fn_recognize)(rpocr_ocr *, const rpocr_image *, rpocr_result *);
 typedef void (*fn_result_free)(rpocr_result *);
 typedef const char *(*fn_last_error)(void);
-
-const char *np_ocr_status_name(np_ocr_status_t st)
-{
-    switch (st) {
-    case NP_OCR_OK:            return "OK";
-    case NP_OCR_ERR_ARG:       return "ERR_ARG";
-    case NP_OCR_ERR_BACKEND:   return "ERR_BACKEND";
-    case NP_OCR_ERR_MODEL:     return "ERR_MODEL";
-    case NP_OCR_ERR_NOMEM:     return "ERR_NOMEM";
-    case NP_OCR_ERR_RECOGNIZE: return "ERR_RECOGNIZE";
-    case NP_OCR_ERR_CAP:       return "ERR_CAP";
-    }
-    return "UNKNOWN";
-}
 
 const char *np_ocr_last_error(np_ocr_engine_t *e)
 {

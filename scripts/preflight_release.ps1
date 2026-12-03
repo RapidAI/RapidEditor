@@ -25,7 +25,7 @@ $fail = 0
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
 try {
-    Write-Host "== [1/4] clean export: $Ref ==" -ForegroundColor Cyan
+    Write-Host "== [1/5] clean export: $Ref ==" -ForegroundColor Cyan
     $tar = Join-Path $tmp 'tree.tar'
     & $gitExe -C $repo archive --format=tar $Ref -o $tar
     if ($LASTEXITCODE -ne 0) { throw "git archive failed for $Ref" }
@@ -33,7 +33,32 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'tar extract failed' }
     Remove-Item -Force $tar
 
-    Write-Host "== [2/4] configure + build (MSVC /W4) ==" -ForegroundColor Cyan
+    # Cross-platform code guarded by #if must have balanced #if/#elif/#else.
+    # A malformed chain (e.g. #else after #else) compiles fine on Windows but
+    # breaks macOS/Linux/Android; catch it before pushing a tag.
+    Write-Host "== [2/5] preprocessor structure ==" -ForegroundColor Cyan
+    $ppBad = $false
+    $srcDir = Join-Path $tmp 'src'
+    foreach ($f in Get-ChildItem -Recurse -File -Path $srcDir -Filter '*.c') {
+        $stack = New-Object System.Collections.Stack
+        foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
+            $t = $line.Trim()
+            if ($t -match '^#\s*(if|ifdef|ifndef)\b') { $stack.Push($false) }
+            elseif ($t -match '^#\s*elif\b') {
+                if ($stack.Count -eq 0 -or $stack.Peek()) { $ppBad = $true }
+            } elseif ($t -match '^#\s*else\b') {
+                if ($stack.Count -eq 0 -or $stack.Peek()) { $ppBad = $true }
+                $stack.Pop(); $stack.Push($true)
+            } elseif ($t -match '^#\s*endif\b') {
+                if ($stack.Count -eq 0) { $ppBad = $true } else { $stack.Pop() | Out-Null }
+            }
+        }
+        if ($stack.Count -ne 0) { $ppBad = $true }
+    }
+    if ($ppBad) { Write-Host 'PREPROCESSOR STRUCTURE FAILED' -ForegroundColor Red; $fail++ }
+    else { Write-Host 'PREPROCESSOR STRUCTURE OK' -ForegroundColor Green }
+
+    Write-Host "== [3/5] configure + build (MSVC /W4) ==" -ForegroundColor Cyan
     $vsRoot = 'C:\Program Files\Microsoft Visual Studio'
     $vsDir = $null
     foreach ($ed in Get-ChildItem $vsRoot -Directory -ErrorAction SilentlyContinue) {
@@ -68,7 +93,7 @@ try {
     }
 
     if ($fail -eq 0) {
-        Write-Host "== [3/4] unit regression ==" -ForegroundColor Cyan
+        Write-Host "== [4/5] unit regression ==" -ForegroundColor Cyan
         $tlog = Join-Path $env:TEMP 'rapideditor-preflight-tests.log'
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tmp 'scripts\run_tests.ps1') *> $tlog
         Get-Content $tlog | Select-Object -Last 3
@@ -81,7 +106,7 @@ try {
     }
 
     if ($fail -eq 0 -and -not $Quick) {
-        Write-Host "== [4/4] process-level E2E ==" -ForegroundColor Cyan
+        Write-Host "== [5/5] process-level E2E ==" -ForegroundColor Cyan
         $elog = Join-Path $env:TEMP 'rapideditor-preflight-e2e.log'
         & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $tmp 'scripts\run_e2e.ps1') *> $elog
         Get-Content $elog | Select-Object -Last 3
@@ -92,7 +117,7 @@ try {
             Write-Host 'E2E OK' -ForegroundColor Green
         }
     } elseif ($Quick) {
-        Write-Host '== [4/4] E2E skipped (-Quick) ==' -ForegroundColor Yellow
+        Write-Host '== [5/5] E2E skipped (-Quick) ==' -ForegroundColor Yellow
     }
 
     if ($fail -gt 0) {
