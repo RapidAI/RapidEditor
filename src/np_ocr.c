@@ -12,8 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Header is only needed by the backend implementation; Android's stub path
+ * must not require the vendored include dir (its CMake target has none). */
+#if !defined(__ANDROID__)
 #define RPOCR_NO_OPTIONS_INIT_MACRO
 #include "rapidocrlite/rapidocrlite.h"
+#endif
 
 /* ---- 平台抽象：动态加载 + 可执行文件路径 + 文件名/分隔符 ---------------- */
 /* RapidOCRLite publishes C-ABI shared libs for Windows x64, macOS x86_64/

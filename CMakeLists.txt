@@ -209,14 +209,19 @@ else()
     cui_app_target(RapidEditor)
 endif()
 
+# D1 本地 OCR: RapidOCRLite C ABI header is needed wherever the backend is
+# compiled in (np_ocr.c includes it only when !__ANDROID__); the shared lib
+# itself is resolved at runtime via dlopen/LoadLibrary, no link-time dep.
+if(NOT ANDROID)
+    target_include_directories(RapidEditor PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/include")
+endif()
+
 if(WIN32)
     # WebView2 C++ headers (loader functions are resolved via LoadLibrary, so
     # no import .lib is needed).
     target_include_directories(RapidEditor PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/include"
-        # D1 本地 OCR：RapidOCRLite C ABI 头（DLL 同样 LoadLibrary 解析，
-        # 不链接 .lib）。
-        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/rapidocrlite/include")
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/webview2/include")
 
     # CommandLineToArgvW / LocalFree for UTF-8 command lines; ws2_32 for the
     # built-in loopback HTTP server used by the HTML Web preview; crypt32 for
