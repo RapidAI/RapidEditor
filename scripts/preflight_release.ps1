@@ -43,12 +43,12 @@ try {
         $stack = New-Object System.Collections.Stack
         foreach ($line in [System.IO.File]::ReadLines($f.FullName)) {
             $t = $line.Trim()
-            if ($t -match '^#\s*(if|ifdef|ifndef)\b') { $stack.Push($false) }
+            if ($t -match '^#\s*(if|ifdef|ifndef)\b') { $stack.Push($false) | Out-Null }
             elseif ($t -match '^#\s*elif\b') {
                 if ($stack.Count -eq 0 -or $stack.Peek()) { $ppBad = $true }
             } elseif ($t -match '^#\s*else\b') {
                 if ($stack.Count -eq 0 -or $stack.Peek()) { $ppBad = $true }
-                $stack.Pop(); $stack.Push($true)
+                $stack.Pop() | Out-Null; $stack.Push($true) | Out-Null
             } elseif ($t -match '^#\s*endif\b') {
                 if ($stack.Count -eq 0) { $ppBad = $true } else { $stack.Pop() | Out-Null }
             }
