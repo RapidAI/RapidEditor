@@ -65,11 +65,17 @@ static void del_tree(const char *dir)
         if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
         char child[MAX_PATH];
         snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) del_tree(child);
-        else DeleteFileA(child);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            del_tree(child);
+        } else {
+            DeleteFileA(child);
+        }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     RemoveDirectoryA(dir);
+    /* A loaded rapidocrlite.dll can stay mapped until process exit, so the
+     * final cleanup may leave that one copy. The fixed directory name means
+     * the next run's del_tree(root) removes it; nothing accumulates. */
 }
 
 static int copy_to(const char *src, const char *dst)
@@ -86,9 +92,10 @@ static void test_bundled_layout(const char *dll, const char *det,
         CHECK(0, "bundled: GetTempPathA");
         return;
     }
-    snprintf(root, sizeof root, "%sre-ocr-bundled-%lu", tmp,
-             (unsigned long)GetCurrentProcessId());
-    del_tree(root);  /* leftovers from a crashed earlier run */
+    /* Fixed name: a crashed earlier run leaves a dir we can clean next time.
+     * (PID-suffixed names accumulated stale dll copies when cleanup failed.) */
+    snprintf(root, sizeof root, "%sre-ocr-bundled", tmp);
+    del_tree(root);
 
     char ok[MAX_PATH], ok_models[MAX_PATH], ok_ocr[MAX_PATH];
     char bad[MAX_PATH], bad_ocr[MAX_PATH];
