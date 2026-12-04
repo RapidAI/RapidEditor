@@ -170,6 +170,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'NSIS packaging failed' }
           Get-ChildItem dist\*.exe | Select-Object Name, Length
 
+      - name: Verify installed OCR payload
+        # A NSIS installer can be built from a payload that silently omitted
+        # the OCR files (make_installers.bat guards each path with `if exist`).
+        # Install the x64 setup for real and assert the paths the runtime
+        # reads, so a missing model/dll fails the build instead of shipping.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Get-ChildItem 'dist\RapidEditor-*-windows-x64-setup.exe' |
+            Select-Object -First 1
+          if (-not $setup) { throw 'x64 NSIS installer not produced' }
+          $dest = Join-Path $env:RUNNER_TEMP 'rapideditor-payload-check'
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+          # NSIS /S is silent but asynchronous; Start-Process -Wait is needed
+          # (a plain `&` call returns before the files are extracted).
+          $proc = Start-Process -FilePath $setup.FullName `
+            -ArgumentList '/S', "/D=$dest" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "NSIS silent install failed with exit code $($proc.ExitCode)"
+          }
+          # --installed makes the absent macOS/Linux artifacts in dist optional.
+          python scripts/verify_release_payload.py dist --installed $dest
+          if ($LASTEXITCODE -ne 0) {
+            throw 'installed OCR payload verification failed'
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-windows

@@ -28,11 +28,16 @@ macOS pkg 的 Payload 是 gzip + 老式 ASCII cpio，Linux AppImage 是 zstd squ
 （元数据块即使未置 0x8000 标志也可能是 zstd）。Windows NSIS 布局一直是
 `$INSTDIR\models\ocr\`，是正确的。
 
-这套解包核验已沉淀为 `scripts/verify_release_payload.py`，并在 release workflow
-发布资产**之前**作为门禁运行（使用 venv 安装 `zstandard`）。它按完整路径断言
-macOS/Linux 的 OCR 库和三个模型，并额外要求 `models/` 父目录存在；失败时输出
-`::error::` annotation 并阻断发布。也可本地对已安装树核验：
-`python3 scripts/verify_release_payload.py dist/ --installed <安装目录>`。
+这套解包核验已沉淀为 `scripts/verify_release_payload.py`。release workflow 里
+`payload-check` job 在**每次构建**都解包 macOS pkg / 两个 Linux AppImage（venv
+安装 `zstandard`），按完整路径断言 OCR 库和三个模型，并额外要求 `models/` 父目录
+存在；`release` job 依赖它，失败即阻断发布。Windows 则在自己的构建 job 里把
+x64 NSIS 安装包**静默安装**到临时目录后用 `--installed` 断言同样几项完整路径
+（`make_installers.bat` 对 OCR 文件也是 `if exist` 守卫，漏了照样能构建成功）。
+失败时输出 `::error::` annotation。本地用法：
+`python3 scripts/verify_release_payload.py dist/`，或单验安装树
+`python3 scripts/verify_release_payload.py <任一目录> --installed <安装目录>`
+（后者不会为 dist 里缺失的 pkg/AppImage 误报）。
 
 CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步骤失败时
 会把错误行写成 Actions annotations（`::error::`），匿名读 `/check-runs/{id}/annotations`

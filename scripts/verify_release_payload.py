@@ -191,12 +191,17 @@ def check_installed(root):
     return ok
 
 
-def one(paths, pattern, label):
+def one(paths, pattern, label, required=True):
     matches = [p for p in paths if re.search(pattern, os.path.basename(p))]
-    if len(matches) != 1:
+    if len(matches) == 1:
+        return matches[0]
+    # With --installed, the dist directory may legitimately contain no
+    # macOS/Linux artifacts at all (e.g. the Windows build job verifying its
+    # own installer). Do not emit an error annotation for an absent artifact
+    # in that case; ambiguity (>1) is still an error.
+    if len(matches) > 1 or required:
         fail(f"expected exactly one {label} artifact, found {len(matches)}")
-        return None
-    return matches[0]
+    return None
 
 
 def main():
@@ -210,8 +215,11 @@ def main():
         return 2
     paths = [os.path.join(args.dist, f) for f in os.listdir(args.dist)]
     results = []
+    # An installed-tree check may run in a job that produced no pkg/AppImage;
+    # missing artifacts are then optional instead of a false ::error::.
+    artifacts_required = not args.installed
 
-    pkg = one(paths, r"macos.*\.pkg$", "macOS pkg")
+    pkg = one(paths, r"macos.*\.pkg$", "macOS pkg", required=artifacts_required)
     if pkg:
         try:
             results.append(check_pkg(pkg))
@@ -220,7 +228,8 @@ def main():
             results.append(False)
 
     for arch in ("x86_64", "aarch64"):
-        ap_img = one(paths, rf"linux.*{arch}.*\.AppImage$", f"Linux {arch} AppImage")
+        ap_img = one(paths, rf"linux.*{arch}.*\.AppImage$",
+                     f"Linux {arch} AppImage", required=artifacts_required)
         if ap_img:
             try:
                 results.append(check_appimage(ap_img, arch))
