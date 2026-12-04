@@ -39,6 +39,11 @@ x64 NSIS 安装包**静默安装**到临时目录后用 `--installed` 断言同�
 `python3 scripts/verify_release_payload.py <任一目录> --installed <安装目录>`
 （后者不会为 dist 里缺失的 pkg/AppImage 误报）。
 
+**OCR E2E 进 CI**：release workflow 的 windows job 在 x64 构建后跑
+`run_e2e.ps1 -OnlyOcr`（真实引擎 + 模型 + 上述 bundled 布局用例）；`-OnlyOcr`
+只编译运行 `e2e_ocr`，跳过需要 mock 服务器的 x3 和需要 pandoc 的 dcv——那两个
+仍只在本地完整预检里跑。这样每次提交（不只发版）都能验证运行时布局发现。
+
 **产物路径校验不能只靠外部脚本**：应用真正调用的是 `np_ocr_open_bundled()`，
 它从 exe 目录向上最多 4 层找 `<dir>/models/ocr/`。`scripts/e2e_ocr.c` 除显式
 路径用例外，还在临时目录分别搭「正确布局（models/ocr + 库同目录）」与

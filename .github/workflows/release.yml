@@ -131,6 +131,15 @@ jobs:
               Select-Object -Last 25 | ForEach-Object { Write-Output "::error::$($_.Line)" }
           }
 
+      - name: OCR E2E (layout discovery + real engine)
+        # e2e_ocr needs only in-repo assets (vendored dll, models, fixture)
+        # and MSVC, so it runs on every build. The x3/dcv harnesses need a
+        # mock server / pandoc and stay in the local full preflight.
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_e2e.ps1 -OnlyOcr
+          if ($LASTEXITCODE -ne 0) { throw 'OCR E2E failed' }
+
       - name: Set up MSVC ARM64 (cross)
         uses: ilammy/msvc-dev-cmd@v1
         with:

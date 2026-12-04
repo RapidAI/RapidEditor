@@ -1,5 +1,9 @@
 # One-shot E2E runner for RapidEditor's process-level harnesses.
-# Usage: powershell -ExecutionPolicy Bypass -File scripts\run_e2e.ps1 [-HardHeap]
+# Usage: powershell -ExecutionPolicy Bypass -File scripts\run_e2e.ps1 [-HardHeap] [-OnlyOcr]
+#
+# -OnlyOcr: build/run only e2e_ocr (no mock server, no pandoc needed). Used
+#           in CI's Windows job, where the OCR harness is the only one whose
+#           runtime dependencies (vendored dll + models) are all in-repo.
 #
 # - e2e_x3:  np_x3_api_search -> np_net_get_json (WinHTTP) -> scripts\mock_x3.py
 #            (nine scenarios; the scrub-key case reads env X3_E2E_KEY).
@@ -14,7 +18,7 @@
 # Both harnesses run in a temp working dir so repo stays clean; the mock
 # server is started/stopped here, by port.
 
-param([switch]$HardHeap)
+param([switch]$HardHeap, [switch]$OnlyOcr)
 
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
@@ -66,28 +70,30 @@ __declspec(allocate(".CRT$XCU")) static int (*heapguard_p)(void) = heapguard_ini
 }
 
 $fail = 0
-
-Write-Host "== build e2e_x3 ==" -ForegroundColor Cyan
 Set-Location $out
-cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
-    /I "$repo\vendor\CUI\include" `
-    /Fe:e2e_x3.exe `
-    "$repo\scripts\e2e_x3.c" `
-    "$repo\src\np_x3api.c" "$repo\src\np_net.c" "$repo\src\np_skillsearch.c" `
-    "$repo\src\np_searchprofile.c" "$repo\src\np_skillmgr.c" "$repo\src\np_texttools.c" `
-    "$repo\src\np_capability.c" "$repo\src\np_patch.c" "$repo\src\np_job.c" `
-    "$repo\src\np_integrity.c" "$repo\src\np_zip.c" `
-    "$repo\vendor\CUI\src\cui_inflate.c" user32.lib winhttp.lib |
-    Select-String -Pattern "error"
-if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
 
-Write-Host "== build e2e_dcv ==" -ForegroundColor Cyan
-cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
-    /I "$repo\vendor\rapidocrlite\include" `
-    /Fe:e2e_dcv.exe `
-    "$repo\scripts\e2e_dcv_pandoc.c" "$repo\src\np_docconv.c" |
-    Select-String -Pattern "error|warning"
-if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
+if (-not $OnlyOcr) {
+    Write-Host "== build e2e_x3 ==" -ForegroundColor Cyan
+    cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
+        /I "$repo\vendor\CUI\include" `
+        /Fe:e2e_x3.exe `
+        "$repo\scripts\e2e_x3.c" `
+        "$repo\src\np_x3api.c" "$repo\src\np_net.c" "$repo\src\np_skillsearch.c" `
+        "$repo\src\np_searchprofile.c" "$repo\src\np_skillmgr.c" "$repo\src\np_texttools.c" `
+        "$repo\src\np_capability.c" "$repo\src\np_patch.c" "$repo\src\np_job.c" `
+        "$repo\src\np_integrity.c" "$repo\src\np_zip.c" `
+        "$repo\vendor\CUI\src\cui_inflate.c" user32.lib winhttp.lib |
+        Select-String -Pattern "error"
+    if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
+
+    Write-Host "== build e2e_dcv ==" -ForegroundColor Cyan
+    cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
+        /I "$repo\vendor\rapidocrlite\include" `
+        /Fe:e2e_dcv.exe `
+        "$repo\scripts\e2e_dcv_pandoc.c" "$repo\src\np_docconv.c" |
+        Select-String -Pattern "error|warning"
+    if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
+}
 
 Write-Host "== build e2e_ocr ==" -ForegroundColor Cyan
 cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
@@ -97,31 +103,33 @@ cl /nologo /utf-8 /W4 /D_CRT_SECURE_NO_WARNINGS @hhFlags /I "$repo\src" `
     Select-String -Pattern "error|warning"
 if ($LASTEXITCODE -ne 0) { Write-Host "BUILD FAILED" -ForegroundColor Red; exit 1 }
 
-# ---- run e2e_x3 with the mock provider ---------------------------------
-Write-Host "== e2e_x3 (mock on 127.0.0.1:8765) ==" -ForegroundColor Cyan
-$mock = Start-Process python -ArgumentList "`"$repo\scripts\mock_x3.py`"" `
-        -WorkingDirectory $repo -PassThru -WindowStyle Hidden
-$env:X3_E2E_KEY = "sk-live-abc123"   # scrub-key case asserts this exact value
-try {
-    Push-Location $out
-    & ".\e2e_x3.exe"
-    if ($LASTEXITCODE -ne 0) { Write-Host "E2E_X3 FAILED" -ForegroundColor Red; $fail++ }
-    Pop-Location
-} finally {
-    Get-Process -Id $mock.Id -ErrorAction SilentlyContinue | Stop-Process -Force -Confirm:$false
-    # belt and braces: kill anything still listening on the mock port
-    Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
-        ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -Confirm:$false }
-}
+if (-not $OnlyOcr) {
+    # ---- run e2e_x3 with the mock provider -----------------------------
+    Write-Host "== e2e_x3 (mock on 127.0.0.1:8765) ==" -ForegroundColor Cyan
+    $mock = Start-Process python -ArgumentList "`"$repo\scripts\mock_x3.py`"" `
+            -WorkingDirectory $repo -PassThru -WindowStyle Hidden
+    $env:X3_E2E_KEY = "sk-live-abc123"   # scrub-key case asserts this exact value
+    try {
+        Push-Location $out
+        & ".\e2e_x3.exe"
+        if ($LASTEXITCODE -ne 0) { Write-Host "E2E_X3 FAILED" -ForegroundColor Red; $fail++ }
+        Pop-Location
+    } finally {
+        Get-Process -Id $mock.Id -ErrorAction SilentlyContinue | Stop-Process -Force -Confirm:$false
+        # belt and braces: kill anything still listening on the mock port
+        Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue |
+            ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -Confirm:$false }
+    }
 
-# ---- run e2e_dcv with real pandoc --------------------------------------
-Write-Host "== e2e_dcv (real pandoc spawn) ==" -ForegroundColor Cyan
-if ($env:PANDOC_EXE) { $env:PATH = "$env:PANDOC_EXE;$env:PATH" }
-Copy-Item (Join-Path $repo "tests\golden\docconv_test.md") $out -Force
-Push-Location $out
-& ".\e2e_dcv.exe"
-if ($LASTEXITCODE -ne 0) { Write-Host "E2E_DCV FAILED" -ForegroundColor Red; $fail++ }
-Pop-Location
+    # ---- run e2e_dcv with real pandoc ----------------------------------
+    Write-Host "== e2e_dcv (real pandoc spawn) ==" -ForegroundColor Cyan
+    if ($env:PANDOC_EXE) { $env:PATH = "$env:PANDOC_EXE;$env:PATH" }
+    Copy-Item (Join-Path $repo "tests\golden\docconv_test.md") $out -Force
+    Push-Location $out
+    & ".\e2e_dcv.exe"
+    if ($LASTEXITCODE -ne 0) { Write-Host "E2E_DCV FAILED" -ForegroundColor Red; $fail++ }
+    Pop-Location
+}
 
 # ---- run e2e_ocr against the bundled vendor dll + models ---------------
 Write-Host "== e2e_ocr (real RapidOCRLite engine + PP-OCRv6) ==" -ForegroundColor Cyan
