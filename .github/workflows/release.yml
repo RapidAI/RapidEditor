@@ -211,6 +211,9 @@ jobs:
   # install-linux.sh (attached to the release) picks the right one by uname -m.
   linux:
     needs: meta
+    # A stuck apt download on ubuntu-24.04 x86_64 previously held the release
+    # job for 30+ minutes. Fail loudly instead of hanging forever.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -225,6 +228,12 @@ jobs:
       RE_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
+      - name: Normalise apt mirror
+        run: |
+          # Some ubuntu-24.04 x86_64 runners route apt to a very slow
+          # azure.archive.ubuntu.com mirror; downloads can stall for 30 min.
+          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) \
+            -exec sed -i 's|azure.archive.ubuntu.com|archive.ubuntu.com|g' {} + || true
       - name: Install build dependencies
         run: |
           sudo apt-get update
