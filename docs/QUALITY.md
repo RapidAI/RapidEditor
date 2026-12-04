@@ -50,6 +50,16 @@ x64 NSIS 安装包**静默安装**到临时目录后用 `--installed` 断言同�
 失败，而 windows 是 `payload-check` 与 `release` 的前置依赖，因此自动阻断发布。
 harness 自带 MSVC/SDK 探测，CI 上只需 runner 的 python 跑 `check_config.py`。
 
+**接入即抓到的隐藏前置条件**：首次在 CI 跑，`test_agent` 与 `test_t8audit` 两个
+roundtrip 用例失败，本地却全绿。根因是二者把文件写到 `build-msvc/`，注释声称
+「目录存在」——那只是本地工作树的残留构建目录，CI 干净 checkout 里构建目录叫
+`build-win-x64`，`np_ag_save`/`np_t8_save` 用 `fopen("wb")` 不建父目录，直接 `ERR_IO`。
+修复是测试自己 `MKDIR`（存在也无害），与 `test_c4timeline` 的既有模式一致；判别力
+用「本地移走 build-msvc 后重跑」验证过（81 全过）。教训：**runIn=repo 的持久化
+测试不能假设任何本地构建目录存在**。`run_tests.ps1` 的 `TEST FAILED` 现在也带用例名，
+否则 CI 上只有裸失败行无法定位。CI 失败诊断见 workflow：先把 CAUSE annotation 输出
+再打日志尾，因为 GitHub 每个 check 只显示约 10 条 annotation。
+
 **产物路径校验不能只靠外部脚本**：应用真正调用的是 `np_ocr_open_bundled()`，
 它从 exe 目录向上最多 4 层找 `<dir>/models/ocr/`。`scripts/e2e_ocr.c` 除显式
 路径用例外，还在临时目录分别搭「正确布局（models/ocr + 库同目录）」与
