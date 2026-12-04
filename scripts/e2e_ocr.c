@@ -48,6 +48,129 @@ static int find_root(void)
     return 0;
 }
 
+/* ---- bundled layout discovery ----------------------------------------
+ * v1.3.14 shipped models under <exe>/ocr/ while the runtime searches
+ * <exe>/models/ocr/. The explicit-path E2E above cannot catch that: the app
+ * uses np_ocr_open_bundled(). Stage both layouts in a temp tree and drive
+ * that exact entry point.
+ */
+static void del_tree(const char *dir)
+{
+    char pat[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+        char child[MAX_PATH];
+        snprintf(child, sizeof child, "%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) del_tree(child);
+        else DeleteFileA(child);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    RemoveDirectoryA(dir);
+}
+
+static int copy_to(const char *src, const char *dst)
+{
+    return CopyFileA(src, dst, FALSE) != 0;
+}
+
+static void test_bundled_layout(const char *dll, const char *det,
+                                const char *rec, const char *dict,
+                                const char *fx)
+{
+    char tmp[MAX_PATH], root[MAX_PATH];
+    if (!GetTempPathA(sizeof tmp, tmp)) {
+        CHECK(0, "bundled: GetTempPathA");
+        return;
+    }
+    snprintf(root, sizeof root, "%sre-ocr-bundled-%lu", tmp,
+             (unsigned long)GetCurrentProcessId());
+    del_tree(root);  /* leftovers from a crashed earlier run */
+
+    char ok[MAX_PATH], ok_models[MAX_PATH], ok_ocr[MAX_PATH];
+    char bad[MAX_PATH], bad_ocr[MAX_PATH];
+    snprintf(ok, sizeof ok, "%s\\ok", root);
+    snprintf(ok_models, sizeof ok_models, "%s\\models", ok);
+    snprintf(ok_ocr, sizeof ok_ocr, "%s\\ocr", ok_models);
+    snprintf(bad, sizeof bad, "%s\\bad", root);
+    snprintf(bad_ocr, sizeof bad_ocr, "%s\\ocr", bad);
+    /* CreateDirectoryA only creates one level; parents must come first. */
+    CreateDirectoryA(root, NULL);
+    CreateDirectoryA(ok, NULL);
+    CreateDirectoryA(ok_models, NULL);
+    CreateDirectoryA(ok_ocr, NULL);
+    CreateDirectoryA(bad, NULL);
+    CreateDirectoryA(bad_ocr, NULL);
+
+    char dll_ok[MAX_PATH], det_ok[MAX_PATH], rec_ok[MAX_PATH], dict_ok[MAX_PATH];
+    snprintf(dll_ok, sizeof dll_ok, "%s\\rapidocrlite.dll", ok);
+    snprintf(det_ok, sizeof det_ok, "%s\\PP-OCRv6_det_small.onnx", ok_ocr);
+    snprintf(rec_ok, sizeof rec_ok, "%s\\PP-OCRv6_rec_small.onnx", ok_ocr);
+    snprintf(dict_ok, sizeof dict_ok, "%s\\PP-OCRv6_dict.txt", ok_ocr);
+    int staged = copy_to(dll, dll_ok) & copy_to(det, det_ok) &
+                 copy_to(rec, rec_ok) & copy_to(dict, dict_ok);
+    CHECK(staged, "bundled: staged models/ocr layout with in-dir dll");
+    if (!staged) { del_tree(root); return; }
+
+    /* v1.3.14 layout: model directly under <exe>/ocr/, no models/ parent. */
+    char det_bad[MAX_PATH];
+    snprintf(det_bad, sizeof det_bad, "%s\\PP-OCRv6_det_small.onnx", bad_ocr);
+    CHECK(copy_to(det, det_bad), "bundled: staged old ocr/ layout");
+
+    char exe_ok[MAX_PATH], exe_bad[MAX_PATH];
+    snprintf(exe_ok, sizeof exe_ok, "%s\\RapidEditor.exe", ok);
+    snprintf(exe_bad, sizeof exe_bad, "%s\\RapidEditor.exe", bad);
+    np_ocr_status_t st;
+    np_ocr_engine_t *e = np_ocr_open_bundled(exe_ok, &st);
+    CHECK(e != NULL && st == NP_OCR_OK, "bundled: models/ocr discovered");
+    if (e) {
+        FILE *f = fopen(fx, "rb");
+        if (f) {
+            int w = 0, h = 0;
+            if (fread(&w, 4, 1, f) == 1 && fread(&h, 4, 1, f) == 1) {
+                size_t npix = (size_t)w * (size_t)h;
+                unsigned char *rgba = (unsigned char *)malloc(npix * 4);
+                if (rgba && fread(rgba, 4, npix, f) == npix) {
+                    np_ocr_line_t lines[16];
+                    int n = -1;
+                    np_ocr_status_t rst = np_ocr_recognize_rgba(
+                        e, rgba, w, h, lines, 16, &n);
+                    CHECK(rst == NP_OCR_OK && n >= 1,
+                          "bundled: discovered engine recognizes fixture");
+                } else {
+                    CHECK(0, "bundled: fixture pixel read");
+                }
+                free(rgba);
+            } else {
+                CHECK(0, "bundled: fixture header read");
+            }
+            fclose(f);
+        } else {
+            CHECK(0, "bundled: fixture open");
+        }
+        np_ocr_close(e);
+    }
+
+    np_ocr_status_t st_bad;
+    np_ocr_engine_t *e_bad = np_ocr_open_bundled(exe_bad, &st_bad);
+    CHECK(e_bad == NULL, "bundled: old ocr/ layout fails closed");
+    if (e_bad) np_ocr_close(e_bad);
+
+    /* Development tree: exe in a subdir, assets found by walking up. */
+    char dev_exe[MAX_PATH];
+    snprintf(dev_exe, sizeof dev_exe, "%s\\build-preflight\\RapidEditor.exe", g_root);
+    np_ocr_status_t st_dev;
+    np_ocr_engine_t *e_dev = np_ocr_open_bundled(dev_exe, &st_dev);
+    CHECK(e_dev != NULL && st_dev == NP_OCR_OK,
+          "bundled: dev tree parent lookup");
+    if (e_dev) np_ocr_close(e_dev);
+
+    del_tree(root);
+}
+
 int main(void)
 {
     puts("== D1 local OCR E2E (RapidOCRLite + PP-OCRv6) ==");
@@ -155,6 +278,11 @@ int main(void)
     /* 7. 负例：模型路径不存在 -> ERR_MODEL（真实 DLL 加载成功但创建失败）。 */
     np_ocr_engine_t *e3 = np_ocr_open(dll, "no-such-det.onnx", rec, dict, &st);
     CHECK(e3 == NULL && st == NP_OCR_ERR_MODEL, "missing det model -> ERR_MODEL");
+
+    /* 8. Runtime layout discovery — the np_ocr_open_bundled() path the app
+     * actually uses, including the v1.3.14 wrong-layout regression. */
+    puts("  == bundled layout discovery ==");
+    test_bundled_layout(dll, det, rec, dict, fx);
 
     free(rgba);
     if (g_fails == 0) printf("E2E ALL PASSED\n");
