@@ -262,6 +262,11 @@ jobs:
               echo "::error::$line"
             done
           fi
+      - name: OCR E2E (layout discovery + real engine)
+        # Payload checks only prove the .dylib and models exist at the right
+        # paths. Exercise dlopen() + recognition with the real engine so an
+        # ABI/dependency regression fails the build on macOS too.
+        run: bash scripts/run_e2e_ocr.sh
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-macos
@@ -315,6 +320,10 @@ jobs:
               echo "::error::$line"
             done
           fi
+      - name: OCR E2E (layout discovery + real engine)
+        # Same runtime check as macOS/Windows, against the platform .so.
+        # A missing transitive dependency would only surface here.
+        run: bash scripts/run_e2e_ocr.sh
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-linux-${{ matrix.arch }}
