@@ -140,6 +140,20 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_e2e.ps1 -OnlyOcr
           if ($LASTEXITCODE -ne 0) { throw 'OCR E2E failed' }
 
+      - name: Unit tests (81 suites)
+        # run_tests.ps1 compiles and runs the 81 standalone unit tests that
+        # cover the non-OCR modules (AI, reverse engineering, doc conversion,
+        # X3, MCP, ...). Until now they ran only in the local pre-release
+        # preflight, so a regression there left CI green. The harness
+        # self-detects MSVC/SDK and needs only python for check_config.py.
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_tests.ps1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::unit test suite failed (exit $LASTEXITCODE)"
+            throw 'unit tests failed'
+          }
+
       - name: Set up MSVC ARM64 (cross)
         uses: ilammy/msvc-dev-cmd@v1
         with:

@@ -44,6 +44,12 @@ x64 NSIS 安装包**静默安装**到临时目录后用 `--installed` 断言同�
 只编译运行 `e2e_ocr`，跳过需要 mock 服务器的 x3 和需要 pandoc 的 dcv——那两个
 仍只在本地完整预检里跑。这样每次提交（不只发版）都能验证运行时布局发现。
 
+**81 个单测进 CI**：windows job 紧接 E2E 后跑 `run_tests.ps1`（覆盖 AI、逆向、
+文档转换、X3、MCP 等非 OCR 模块，外加 `check_config.py` 静态一致性检查）。此前单测
+只在本地预检里跑，任何让单测回归的提交 CI 仍全绿；现在单测失败会让 windows job
+失败，而 windows 是 `payload-check` 与 `release` 的前置依赖，因此自动阻断发布。
+harness 自带 MSVC/SDK 探测，CI 上只需 runner 的 python 跑 `check_config.py`。
+
 **产物路径校验不能只靠外部脚本**：应用真正调用的是 `np_ocr_open_bundled()`，
 它从 exe 目录向上最多 4 层找 `<dir>/models/ocr/`。`scripts/e2e_ocr.c` 除显式
 路径用例外，还在临时目录分别搭「正确布局（models/ocr + 库同目录）」与
