@@ -54,6 +54,12 @@ release workflow 的 macOS 与 Linux job 在打包后各跑一次。此前 macOS
 `lstat`/`getcwd`/`readlink` 原型）；Windows 侧不要用无声明的 `getcwd`（MSVC 隐式
 int 会截断指针），继续用 `GetCurrentDirectoryA`。
 
+**macOS runner 自带 bash 3.2**：`set -u` 下 `"${empty_array[@]}"` 会直接
+`unbound variable`，脚本在编译前就退出，而 GitHub 日志正文需要 admin 才能下载。
+定位手法是让 workflow 把失败行写成 `::error::` annotation（匿名可读）；修复是
+把平台链接参数作为函数位置参数传入，不展开空数组。首次接入就是这样抓到
+macOS 步骤在脚本第 31 行退出，而不是误判成 dylib 加载失败。
+
 **81 个单测进 CI**：windows job 紧接 E2E 后跑 `run_tests.ps1`（覆盖 AI、逆向、
 文档转换、X3、MCP 等非 OCR 模块，外加 `check_config.py` 静态一致性检查）。此前单测
 只在本地预检里跑，任何让单测回归的提交 CI 仍全绿；现在单测失败会让 windows job
