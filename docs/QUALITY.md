@@ -1,6 +1,6 @@
 # 测试与质量门禁
 
-本文说明仓库的三层质量防线、一键门禁入口，以及各层已知的方法论陷阱（均来自实际
+本文说明仓库的多层质量防线、一键门禁入口，以及各层已知的方法论陷阱（均来自实际
 排障，写在注释里容易丢，集中记录在此）。
 
 ## 发版前预检（强制）
@@ -44,6 +44,16 @@ x64 NSIS 安装包**静默安装**到临时目录后用 `--installed` 断言同�
 只编译运行 `e2e_ocr`，跳过需要 mock 服务器的 x3 和需要 pandoc 的 dcv——那两个
 仍只在本地完整预检里跑。这样每次提交（不只发版）都能验证运行时布局发现。
 
+**OCR E2E 四平台同源**：`scripts/e2e_ocr.c` 把路径分隔符、文件探测、临时目录清理、
+库拷贝和仓库根查找抽成条件编译层（Win32 / POSIX），测试逻辑四平台共用一份；
+`scripts/run_e2e_ocr.sh` 用本机 `cc` 编译 harness + `np_ocr.c`（Linux 链 `-ldl`），
+release workflow 的 macOS 与 Linux job 在打包后各跑一次。此前 macOS/Linux 只有
+**静态**产物校验，`.dylib`/`.so` 的 `dlopen`、依赖解析与真实识别从未在对应平台
+验证过；现在任一平台加载失败都会让该 job 失败，并因 `payload-check`/`release`
+依赖关系阻断发布。编译需注意：POSIX 侧用 `-std=gnu99`（strict c99 下 glibc 隐藏
+`lstat`/`getcwd`/`readlink` 原型）；Windows 侧不要用无声明的 `getcwd`（MSVC 隐式
+int 会截断指针），继续用 `GetCurrentDirectoryA`。
+
 **81 个单测进 CI**：windows job 紧接 E2E 后跑 `run_tests.ps1`（覆盖 AI、逆向、
 文档转换、X3、MCP 等非 OCR 模块，外加 `check_config.py` 静态一致性检查）。此前单测
 只在本地预检里跑，任何让单测回归的提交 CI 仍全绿；现在单测失败会让 windows job
@@ -79,6 +89,7 @@ CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步
 | 动态堆检查 | 同上 `-HardHeap` / `-PageHeap` | 越界写、野 free、双重释放（运行时触发才报） | `np_net_request_win` buf 未初始化 |
 | 静态路径分析 | `cl /analyze`（手工，见下） | 「条件恰好走到边界才触发」的无感缺陷 | `sem_answer` 1 字节越界、预览服务器无上界 fread |
 | 进程级 E2E | `scripts/run_e2e.ps1` | 真实 WinHTTP / 真实 spawn pandoc 的端到端行为 | mock 401/429/5xx→状态映射、密钥 scrub |
+| 跨平台 OCR E2E | `scripts/run_e2e_ocr.sh` / `run_e2e.ps1 -OnlyOcr` | 四平台真实 `dlopen`/`LoadLibrary` + 模型识别 + bundled 布局发现 | v1.3.14 错误布局 fail-closed；POSIX 运行时依赖缺口 |
 | 一键门禁 | `scripts/quality_gate.ps1` | 构建 + 回归 + E2E 串联，任一失败非零退出 | — |
 
 ## 一键门禁

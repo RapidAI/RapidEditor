@@ -265,8 +265,19 @@ jobs:
       - name: OCR E2E (layout discovery + real engine)
         # Payload checks only prove the .dylib and models exist at the right
         # paths. Exercise dlopen() + recognition with the real engine so an
-        # ABI/dependency regression fails the build on macOS too.
-        run: bash scripts/run_e2e_ocr.sh
+        # ABI/dependency regression fails the build on macOS too. Job logs
+        # need admin to download, so echo the failure lines as annotations.
+        shell: bash
+        run: |
+          set +e
+          bash scripts/run_e2e_ocr.sh 2>&1 | tee ocr-e2e.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -iE 'FAIL|error:|warning:|not found|cannot|undefined' ocr-e2e.log | tail -6 |
+              while IFS= read -r line; do echo "::error::CAUSE: $line"; done
+            tail -3 ocr-e2e.log | while IFS= read -r line; do echo "::error::LOG: $line"; done
+          fi
+          exit "$code"
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-macos
@@ -323,7 +334,17 @@ jobs:
       - name: OCR E2E (layout discovery + real engine)
         # Same runtime check as macOS/Windows, against the platform .so.
         # A missing transitive dependency would only surface here.
-        run: bash scripts/run_e2e_ocr.sh
+        shell: bash
+        run: |
+          set +e
+          bash scripts/run_e2e_ocr.sh 2>&1 | tee ocr-e2e.log
+          code=${PIPESTATUS[0]}
+          if [ "$code" -ne 0 ]; then
+            grep -iE 'FAIL|error:|warning:|not found|cannot|undefined' ocr-e2e.log | tail -6 |
+              while IFS= read -r line; do echo "::error::CAUSE: $line"; done
+            tail -3 ocr-e2e.log | while IFS= read -r line; do echo "::error::LOG: $line"; done
+          fi
+          exit "$code"
       - uses: actions/upload-artifact@v4
         with:
           name: rapideditor-linux-${{ matrix.arch }}

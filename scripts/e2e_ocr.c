@@ -283,6 +283,7 @@ static void test_bundled_layout(const char *lib, const char *det,
     np_ocr_status_t st;
     np_ocr_engine_t *e = np_ocr_open_bundled(exe_ok, &st);
     CHECK(e != NULL && st == NP_OCR_OK, "bundled: models/ocr discovered");
+    if (!e) printf("  bundled open status: %s\n", np_ocr_status_name(st));
     if (e) {
         FILE *f = fopen(fx, "rb");
         if (f) {
@@ -360,7 +361,10 @@ int main(void)
     np_ocr_status_t st;
     np_ocr_engine_t *e = np_ocr_open(lib, det, rec, dict, &st);
     CHECK(e != NULL && st == NP_OCR_OK, "engine open (real library + models)");
-    if (!e) return 1;
+    if (!e) {
+        printf("  engine open status: %s\n", np_ocr_status_name(st));
+        return 1;
+    }
 
     /* 2. 读 fixture RGBA 并识别。 */
     FILE *f = fopen(fx, "rb");
