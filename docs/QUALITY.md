@@ -28,6 +28,12 @@ macOS pkg 的 Payload 是 gzip + 老式 ASCII cpio，Linux AppImage 是 zstd squ
 （元数据块即使未置 0x8000 标志也可能是 zstd）。Windows NSIS 布局一直是
 `$INSTDIR\models\ocr\`，是正确的。
 
+这套解包核验已沉淀为 `scripts/verify_release_payload.py`，并在 release workflow
+发布资产**之前**作为门禁运行（使用 venv 安装 `zstandard`）。它按完整路径断言
+macOS/Linux 的 OCR 库和三个模型，并额外要求 `models/` 父目录存在；失败时输出
+`::error::` annotation 并阻断发布。也可本地对已安装树核验：
+`python3 scripts/verify_release_payload.py dist/ --installed <安装目录>`。
+
 CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步骤失败时
 会把错误行写成 Actions annotations（`::error::`），匿名读 `/check-runs/{id}/annotations`
 即可拿到编译错误，不必再临时改 workflow。

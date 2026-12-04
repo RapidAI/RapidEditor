@@ -319,8 +319,26 @@ jobs:
           path: dist/*.apk
           if-no-files-found: error
 
+  payload-check:
+    needs: [windows, macos, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify bundled OCR payload paths
+        # Gate on the built artifacts, not just the source tree: v1.3.14 had
+        # all OCR files in the packages but under <exe>/ocr/ instead of the
+        # <exe>/models/ocr/ path the runtime searches.
+        run: |
+          python3 -m venv .venv-verify
+          .venv-verify/bin/pip install --quiet zstandard
+          .venv-verify/bin/python scripts/verify_release_payload.py dist
+
   release:
-    needs: [meta, windows, macos, linux, android]
+    needs: [meta, windows, macos, linux, android, payload-check]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     steps:
