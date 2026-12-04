@@ -3,6 +3,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR(d) _mkdir(d)
+#else
+#include <sys/stat.h>
+#define MKDIR(d) mkdir(d, 0777)
+#endif
+
 static int checks = 0, failures = 0;
 #define CHECK(c) do { checks++; if (!(c)) { \
     printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
@@ -220,6 +228,7 @@ static void test_audit(void)
 static void test_persistence(void)
 {
     const char *path = "build-msvc/t8_ledger.ini";
+    MKDIR("build-msvc"); /* save 不创建父目录；CI 干净树无此目录 */
     np_t8_version_t v;
     /* 构造干净账本：两工具、多版本、停用、回滚、审计 */
     np_t8_init(&g_l, "persist-test");

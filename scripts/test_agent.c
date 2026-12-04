@@ -3,6 +3,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#include <direct.h>
+#define MKDIR(d) _mkdir(d)
+#else
+#include <sys/stat.h>
+#define MKDIR(d) mkdir(d, 0777)
+#endif
+
 static int checks = 0, failures = 0;
 #define CHECK(c) do { checks++; if (!(c)) { \
     printf("FAIL line %d: %s\n", __LINE__, #c); failures++; } } while (0)
@@ -212,7 +220,8 @@ static void test_context_render(void)
 static void test_persistence(void)
 {
     np_ag_session_t *loaded = &g_loaded;
-    const char *dir = "build-msvc"; /* runIn=repo，目录存在 */
+    const char *dir = "build-msvc"; /* runIn=repo；自建，CI 干净树无此目录 */
+    MKDIR(dir);                     /* 已存在也无害；save 不创建父目录 */
     np_ag_session_init(&g_s, "c2_roundtrip", "cli", "model-x", dir);
     np_ag_set_write_allow(&g_s, "src/");
     np_ag_begin_turn(&g_s);
