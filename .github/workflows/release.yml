@@ -148,9 +148,16 @@ jobs:
         # self-detects MSVC/SDK and needs only python for check_config.py.
         shell: pwsh
         run: |
-          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_tests.ps1
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output "::error::unit test suite failed (exit $LASTEXITCODE)"
+          $tlog = Join-Path $env:RUNNER_TEMP 'unit-tests.log'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run_tests.ps1 *> $tlog
+          $code = $LASTEXITCODE
+          Get-Content $tlog | Select-Object -Last 5
+          if ($code -ne 0) {
+            # Surface the failing suite(s) as annotations so the cause is
+            # readable anonymously (job logs need admin rights to download).
+            Get-Content $tlog | Select-String -Pattern 'FAILED|error' |
+              Select-Object -Last 20 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            Write-Output "::error::unit test suite failed (exit $code)"
             throw 'unit tests failed'
           }
 
