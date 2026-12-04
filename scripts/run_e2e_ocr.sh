@@ -20,16 +20,20 @@ mkdir -p "$out"
 # stay visible on glibc. The harness itself is plain C99-compatible code.
 cflags=(-std=gnu99 -O2 -Wall -Wextra -I "$repo/src" \
         -I "$repo/vendor/rapidocrlite/include")
-ldflags=()
-case "$(uname -s)" in
-  Linux)  ldflags=(-ldl -lm -lpthread) ;;
-  Darwin) ldflags=() ;;  # dlopen/dlsym live in libSystem
-  *)      echo "unsupported platform for OCR E2E: $(uname -s)" >&2; exit 1 ;;
-esac
+# macOS ships bash 3.2, where `"${empty_array[@]}"` under `set -u` aborts
+# with "unbound variable". Pass the platform linker flags as function args
+# instead of expanding an array that is empty on Darwin.
+build_harness() {
+  "$cc" "${cflags[@]}" -o "$out/e2e_ocr" \
+    "$repo/scripts/e2e_ocr.c" "$repo/src/np_ocr.c" "$@"
+}
 
 echo "== build e2e_ocr ($(uname -s)) =="
-"$cc" "${cflags[@]}" -o "$out/e2e_ocr" \
-  "$repo/scripts/e2e_ocr.c" "$repo/src/np_ocr.c" "${ldflags[@]}"
+case "$(uname -s)" in
+  Linux)  build_harness -ldl -lm -lpthread ;;
+  Darwin) build_harness ;;  # dlopen/dlsym live in libSystem
+  *)      echo "unsupported platform for OCR E2E: $(uname -s)" >&2; exit 1 ;;
+esac
 
 echo "== e2e_ocr (real RapidOCRLite engine + PP-OCRv6) =="
 cd "$repo"   # harness locates vendor/ + models/ from the repo root
