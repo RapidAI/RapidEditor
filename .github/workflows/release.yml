@@ -157,11 +157,11 @@ jobs:
             # is null, so echo the raw tail verbatim as annotations - filtering
             # by 'FAILED|error' matches passing "0 failed" lines and hides the
             # real cause. GitHub shows ~10 annotations, so emit the last 9 lines.
-            Get-Content $tlog | Select-Object -Last 9 | ForEach-Object {
-              Write-Output "::error::LOG: $_"
-            }
             Get-Content $tlog | Select-String -Pattern 'TEST FAILED|BUILD FAILED|CONFIG CHECK FAILED|test\(s\) failed' |
               Select-Object -Last 5 | ForEach-Object { Write-Output "::error::CAUSE: $($_.Line)" }
+            Get-Content $tlog | Select-Object -Last 4 | ForEach-Object {
+              Write-Output "::error::LOG: $_"
+            }
             throw "unit tests failed (exit $code)"
           }
 

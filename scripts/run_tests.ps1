@@ -209,7 +209,12 @@ foreach ($t in $tests) {
     if ($usePH) { Write-Host "[pageheap] on" -ForegroundColor DarkGray; Enable-PH "$($t.name).exe" }
     try {
         & $exe
-        if ($LASTEXITCODE -ne 0) { Write-Host "TEST FAILED" -ForegroundColor Red; $fail++ }
+        if ($LASTEXITCODE -ne 0) {
+            # Include the suite name: on CI the log tail can be the only
+            # diagnosable output, and a bare "TEST FAILED" gives no clue.
+            Write-Host "TEST FAILED: $($t.name)" -ForegroundColor Red
+            $fail++
+        }
         else { Write-Host "PASSED" -ForegroundColor Green }
     } finally {
         Disable-PH "$($t.name).exe"
