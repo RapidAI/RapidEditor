@@ -19,6 +19,15 @@ configure + 全量构建 + 单测 + E2E，任何一个阶段失败都直接拒�
 载荷完整性拦「库/模型未入库」——三个平台的打包脚本在 OCR 文件缺失时会静默跳过，
 CI 照样绿但安装包没有本地 OCR，v1.3.14 安装后核验发现过这个风险（当次载荷齐全）。
 
+**载荷「有文件」还不等于「放对位置」**：v1.3.14 的 macOS/Linux 包都含 OCR 库和
+三个模型，但 `cp -R models/ocr <dest>/` 把它们放成了 `<dest>/ocr/`，而
+`np_ocr_open_bundled` 找的是 `<exe_dir>/models/ocr/`，OCR 实际不可用（CI 全绿）。
+现在两个打包脚本改为复制 `models` 父目录，并在复制后逐个断言目标模型路径存在，
+缺一个就构建失败。核验已发布包的正确姿势是解包后看**完整路径**，不是搜文件名：
+macOS pkg 的 Payload 是 gzip + 老式 ASCII cpio，Linux AppImage 是 zstd squashfs
+（元数据块即使未置 0x8000 标志也可能是 zstd）。Windows NSIS 布局一直是
+`$INSTDIR\models\ocr\`，是正确的。
+
 CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步骤失败时
 会把错误行写成 Actions annotations（`::error::`），匿名读 `/check-runs/{id}/annotations`
 即可拿到编译错误，不必再临时改 workflow。

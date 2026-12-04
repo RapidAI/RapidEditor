@@ -77,7 +77,16 @@ case "$MODE" in
         ;;
 esac
 if [ -n "$OCR_LIB" ] && [ -d "$ROOT/models/ocr" ]; then
-    cp -R "$ROOT/models/ocr" "$APP/MacOS/"
+    # Copy the parent "models" directory. cp -R models/ocr <dest>/ yields
+    # <dest>/ocr, but np_ocr_open_bundled searches <exe_dir>/models/ocr.
+    cp -R "$ROOT/models" "$APP/MacOS/"
+    MODEL_DIR="$APP/MacOS/models/ocr"
+    for model in PP-OCRv6_det_small.onnx PP-OCRv6_rec_small.onnx PP-OCRv6_dict.txt; do
+        [ -f "$MODEL_DIR/$model" ] || {
+            echo "ERROR: bundled model missing: $MODEL_DIR/$model" >&2
+            exit 1
+        }
+    done
     echo "==> Bundled local OCR: $(lipo -archs "$OCR_LIB" 2>/dev/null || echo unknown) dylib + models/ocr"
 else
     echo "==> Local OCR runtime not bundled (optional; np_ocr degrades gracefully)."

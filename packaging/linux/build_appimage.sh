@@ -45,7 +45,16 @@ chmod 755 "$APPDIR/usr/bin/RapidEditor"
 OCR_LIB="$ROOT/vendor/rapidocrlite/linux_${ARCH}/librapidocrlite.so.5.0.0"
 if [ -f "$OCR_LIB" ] && [ -d "$ROOT/models/ocr" ]; then
     cp "$OCR_LIB" "$APPDIR/usr/bin/"
-    cp -R "$ROOT/models/ocr" "$APPDIR/usr/bin/"
+    # Copy the parent "models" directory: cp -R models/ocr <dest>/ produces
+    # <dest>/ocr, while np_ocr_open_bundled looks for <exe_dir>/models/ocr.
+    cp -R "$ROOT/models" "$APPDIR/usr/bin/"
+    MODEL_DIR="$APPDIR/usr/bin/models/ocr"
+    for model in PP-OCRv6_det_small.onnx PP-OCRv6_rec_small.onnx PP-OCRv6_dict.txt; do
+        [ -f "$MODEL_DIR/$model" ] || {
+            echo "ERROR: bundled model missing: $MODEL_DIR/$model" >&2
+            exit 1
+        }
+    done
     echo "==> Bundled local OCR: $(basename "$OCR_LIB") + models/ocr"
 else
     echo "==> Local OCR runtime not bundled (optional; np_ocr degrades gracefully)."

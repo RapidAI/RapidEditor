@@ -47,6 +47,10 @@ __pycache__/
 .idea/
 *.swp
 
+# Local-only debugging helpers (machine-specific; never publish)
+scripts/msbuild.ps1
+scripts/shot.py
+
 # Local test data
 big-*.log
 *.log
