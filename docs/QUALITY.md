@@ -11,9 +11,13 @@ powershell -ExecutionPolicy Bypass -File scripts\preflight_release.ps1
 
 v1.3.13 连删三次 tag 的根因不是发版 commit：调用点已提交、配套声明留在未提交的
 工作树，本地增量构建察觉不到缺口。**推 tag 前必须跑上面的预检**：它把 `HEAD`
-用 `git archive` 导出到临时目录，在干净树上跑 configure + 全量构建 + 单测 + E2E，
-任何一个阶段失败都直接拒绝打 tag。`-Quick` 跳过 E2E（离线 / 无 pandoc 时用），
-`-Ref v1.3.13` 可验证已有 tag。
+用 `git archive` 导出到临时目录，在干净树上跑预处理结构校验 + OCR 载荷完整性 +
+configure + 全量构建 + 单测 + E2E，任何一个阶段失败都直接拒绝打 tag。
+`-Quick` 跳过 E2E（离线 / 无 pandoc 时用），`-Ref v1.3.13` 可验证已有 tag。
+
+预处理结构校验拦 `#else after #else` 这类只在非 Windows 平台暴露的编译错误；OCR
+载荷完整性拦「库/模型未入库」——三个平台的打包脚本在 OCR 文件缺失时会静默跳过，
+CI 照样绿但安装包没有本地 OCR，v1.3.14 安装后核验发现过这个风险（当次载荷齐全）。
 
 CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步骤失败时
 会把错误行写成 Actions annotations（`::error::`），匿名读 `/check-runs/{id}/annotations`
