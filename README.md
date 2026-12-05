@@ -227,7 +227,7 @@ git tag v1.1.3 && git push origin v1.1.3
 
 Job 说明：
 
-- `windows`：`windows-latest` 上用 llvm-mingw 一次拿到 x64 与 ARM64 两份二进制（不依赖 Visual Studio），产出 3 个 NSIS 安装包；ARM64 编译失败时降级为仅 x64 包，不阻断发布。同时跑 **OCR E2E**（真实引擎 + bundled 布局发现）、**81 个单测**，并把 x64 安装包静默安装后校验 OCR 载荷完整路径。
+- `windows`：`windows-latest` 上用 llvm-mingw 一次拿到 x64 与 ARM64 两份二进制（不依赖 Visual Studio），产出 3 个 NSIS 安装包；ARM64 编译失败时降级为仅 x64 包，不阻断发布。同时跑 **OCR E2E**（真实引擎 + bundled 布局发现）、**129 个单测**，并把 x64 安装包静默安装后校验 OCR 载荷完整路径。
 - `macos`：`macos-15` 上一次编译 universal 二进制，`pkgbuild` 制作 `.pkg`，内含 Quick Action；打包后跑 OCR E2E。
 - `linux`：`ubuntu-24.04`（x86_64）与 `ubuntu-24.04-arm`（aarch64）各产一个 AppImage；打包后跑 OCR E2E。
 - `android`：Android APK（arm64 / x86_64）。
@@ -244,7 +244,7 @@ vendor/CUI/                CUI UI 库（含 CJK 光标 / 大文件 / macOS 打�
 vendor/rapidocrlite/       本地 OCR 引擎（C ABI 头 + 四平台动态库）
 models/ocr/                PP-OCRv6 det / rec 模型与字典
 assets/                     PNG / ICO / ICNS 图标（packaging/make_icons.py 生成）
-scripts/                   81 个单测 + 4 个 E2E + 门禁脚本 + 产物校验器
+scripts/                   129 个单测 + 4 个 E2E + 门禁脚本 + 产物校验器
 packaging/windows/         NSIS 安装包、交叉工具链、右键菜单
 packaging/macos/           pkg 打包、Info.plist、Quick Action、postinstall
 packaging/linux/           AppImage、AppRun、.desktop、安装/卸载脚本

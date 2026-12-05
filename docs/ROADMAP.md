@@ -5,7 +5,7 @@
 > 真正调用模型的代码只有 5 处，大量模块的"AI 能力"是剪贴板人工中转。
 >
 > **每批的红线不变**：完整六步预检全绿（`scripts/preflight_release.ps1`），
-> 81 单测 + E2E 不回归。任何一批做不到这一点就不要合并。
+> 129 单测 + E2E 不回归。任何一批做不到这一点就不要合并。
 
 ---
 
@@ -124,7 +124,7 @@
 - **判别力验证**：构造一个 content 本身含 `"content":` 字样的响应，
   断言新实现取到正确值、旧 strstr 实现会取错（可用注释掉的旧代码做对照）。
 - 深度超限 / 畸形输入必须返回 NULL 且 `err` 非空，不崩溃、不死循环。
-- 81 + 新增套件全绿，六步预检全绿。
+- 129 + 新增套件全绿，六步预检全绿。
 
 **风险**：低。纯新增模块 + 两处封装替换，签名不变所以影响面小。
 但注意这是**解析响应的唯一入口**，写错会导致所有 AI 功能静默取错内容——
@@ -167,7 +167,7 @@
 - **判别力验证**：临时把 `np_composer.c:419` 的 ignore 参数改回 `NULL`，
   新增的 Composer 用例必须 FAIL；恢复后全绿。这一步不能省——
   v1.3.14 的 OCR 布局 bug 就是"文件在包里但运行时找不到"，同类错误必须有用例能抓。
-- 81 + 新增套件全绿，六步预检全绿。
+- 129 + 新增套件全绿，六步预检全绿。
 
 **运行期证据**：AI 工作台面板的上下文预览里，被 `.aiignore` 命中的文件不再出现。
 
@@ -373,7 +373,7 @@
 
 **验收标准**：
 
-- 81 单测全绿（`test_agent` / `test_ai` 可能需要跟着改）。
+- 129 单测全绿（`test_agent` / `test_ai` 可能需要跟着改）。
 - 手动验证：发起请求 → 点"停止"→ Job 状态为 `NP_JOB_CANCELLED`，
   面板显示"已停止"而非"失败"（README 第 31 行已有这个承诺，不能回归）。
 - 超长输出截断时状态为 `NP_JOB_SUCCEEDED` + 截断标记，不误报失败。
@@ -610,7 +610,7 @@ payload-check 的 Job 描述。
 | 6 | `src/np_mcp_runtime.c/.h`、`scripts/test_mcp_runtime.c`、HTTP transport、发现/健康/授权 UI | 47 checks |
 | 7 | `src/np_skill_runtime.c/.h`、`scripts/test_skill_runtime.c`、Skill 启停/卸载 UI、AI 面板工具清单走 registry | 22 checks |
 | 8 | C2 / T6 / AI 工作台 / MCP 面板文案按真实能力对齐 | 人工核对 |
-| 10 | `scripts/test_b10_late_modules.c`，5 个此前无测试的模块各含 fail-closed 用例 | 24 checks |
+| 10 | `scripts/test_batch10.c`（注入 np_net 传输），5 个此前无测试的模块各含 fail-closed 用例 | 27 checks |
 
 ### 与设计的偏差（均为有意为之，已在代码中标注）
 

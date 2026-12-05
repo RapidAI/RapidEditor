@@ -116,6 +116,12 @@ $tests = @(
     @{ name = "test_match";   src = "scripts\test_match.c";    link = @() },
     @{ name = "test_hexfind"; src = "scripts\test_hexfind.c";  link = @() },
     @{ name = "test_transform"; src = "scripts\test_transform.c"; link = @() },
+    # Batch 10: fail-closed coverage for the 5 previously untested modules.
+    # The test injects its own np_net transport stubs (download failure /
+    # digest mismatch), so np_net.c must NOT be linked here.
+    @{ name = "test_batch10"; src = "scripts\test_batch10.c";
+       link = @("src\np_preview.c","src\np_synctex.c","src\np_templates_online.c","src\np_tinytex.c","src\np_updater.c","src\np_integrity.c");
+       runIn = "repo" },
     # shaper vs HarfBuzz reference (P4 #17); needs the repo root as cwd for assets/fonts
     @{ name = "test_lig"; src = "scripts\test_lig.c"; link = @("vendor\CUI\src\cui_shape.c");
        include = @("vendor\CUI\src"); runIn = "repo" },
@@ -130,7 +136,6 @@ $tests = @(
     @{ name = "test_s1_toolinstall"; src = "scripts\test_s1_toolinstall.c"; link = @("src\np_toolinstall.c","src\np_toolinstall_zip.c","src\np_zip.c","vendor\CUI\src\cui_inflate.c","src\np_toolchain.c","src\np_integrity.c"); include = @("vendor\CUI\src","vendor\CUI\include"); runIn = "repo" },
     @{ name = "test_s1_skillmgr";  src = "scripts\test_s1_skillmgr.c";  link = @("src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c") },
     @{ name = "test_skill_runtime"; src = "scripts\test_skill_runtime.c"; link = @("src\np_skill_runtime.c","src\np_skillmgr.c","src\np_capability.c","src\np_agent_loop.c","src\np_openai.c","src\np_json.c","src\np_integrity.c"); runIn = "repo" },
-    @{ name = "test_b10_late_modules"; src = "scripts\test_b10_late_modules.c"; link = @("src\np_tinytex.c","src\np_net.c","src\np_synctex.c","src\np_updater.c","src\np_templates_online.c","src\np_preview.c","src\np_integrity.c"); libs = @("winhttp.lib","shell32.lib") },
     @{ name = "test_m1_sqlite";    src = "scripts\test_m1_sqlite.c";    link = @("src\np_sqlite.c","src\np_probe.c"); runIn = "repo" },
     @{ name = "test_f2_ooxml";     src = "scripts\test_f2_ooxml.c";     link = @("src\np_ooxml.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" },
     @{ name = "test_f9_golden";    src = "scripts\test_f9_golden.c";    link = @("src\np_ooxml.c","src\np_sqlite.c","src\np_probe.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" },
@@ -182,7 +187,6 @@ $tests = @(
     @{ name = "test_multimodal"; src = "scripts\test_multimodal.c"; link = @("src\np_multimodal.c","src\np_integrity.c"); runIn = "repo" },
     @{ name = "test_layout"; src = "scripts\test_layout.c"; link = @("src\np_layout.c"); runIn = "repo" },
     @{ name = "test_skillsearch"; src = "scripts\test_skillsearch.c"; link = @("src\np_skillsearch.c","src\np_searchprofile.c","src\np_skillmgr.c","src\np_texttools.c","src\np_capability.c","src\np_patch.c","src\np_job.c","src\np_integrity.c"); runIn = "repo" },
-    @{ name = "test_batch10"; src = "scripts\test_batch10.c"; link = @("src\np_preview.c","src\np_synctex.c","src\np_templates_online.c","src\np_tinytex.c","src\np_updater.c","src\np_integrity.c"); runIn = "repo" },
     @{ name = "test_f5path"; src = "scripts\test_f5path.c"; link = @("src\np_f5path.c","src\np_citation.c","src\np_integrity.c"); runIn = "repo" },
     @{ name = "test_f5ooxml"; src = "scripts\test_f5ooxml.c"; link = @("src\np_f5ooxml.c","src\np_ooxml.c","src\np_f5path.c","src\np_citation.c","src\np_integrity.c","vendor\CUI\src\cui_inflate.c"); include = @("vendor\CUI\include"); runIn = "repo" },
     @{ name = "test_docconv"; src = "scripts\test_docconv.c"; link = @("src\np_docconv.c"); runIn = "repo" },

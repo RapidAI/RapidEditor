@@ -60,7 +60,7 @@ int 会截断指针），继续用 `GetCurrentDirectoryA`。
 把平台链接参数作为函数位置参数传入，不展开空数组。首次接入就是这样抓到
 macOS 步骤在脚本第 31 行退出，而不是误判成 dylib 加载失败。
 
-**81 个单测进 CI**：windows job 紧接 E2E 后跑 `run_tests.ps1`（覆盖 AI、逆向、
+**129 个单测进 CI**：windows job 紧接 E2E 后跑 `run_tests.ps1`（覆盖 AI、逆向、
 文档转换、X3、MCP 等非 OCR 模块，外加 `check_config.py` 静态一致性检查）。此前单测
 只在本地预检里跑，任何让单测回归的提交 CI 仍全绿；现在单测失败会让 windows job
 失败，而 windows 是 `payload-check` 与 `release` 的前置依赖，因此自动阻断发布。
@@ -71,7 +71,7 @@ roundtrip 用例失败，本地却全绿。根因是二者把文件写到 `build
 「目录存在」——那只是本地工作树的残留构建目录，CI 干净 checkout 里构建目录叫
 `build-win-x64`，`np_ag_save`/`np_t8_save` 用 `fopen("wb")` 不建父目录，直接 `ERR_IO`。
 修复是测试自己 `MKDIR`（存在也无害），与 `test_c4timeline` 的既有模式一致；判别力
-用「本地移走 build-msvc 后重跑」验证过（81 全过）。教训：**runIn=repo 的持久化
+用「本地移走 build-msvc 后重跑」验证过（当时 81 套件全过）。教训：**runIn=repo 的持久化
 测试不能假设任何本地构建目录存在**。`run_tests.ps1` 的 `TEST FAILED` 现在也带用例名，
 否则 CI 上只有裸失败行无法定位。CI 失败诊断见 workflow：先把 CAUSE annotation 输出
 再打日志尾，因为 GitHub 每个 check 只显示约 10 条 annotation。
@@ -91,7 +91,7 @@ CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步
 
 | 层 | 入口 | 检测什么 | 典型战果 |
 |---|---|---|---|
-| 功能回归 | `scripts/run_tests.ps1` | 81 个独立构建的单元套件（每套件数十至上百断言） | X3 终态语义误标、pandoc 3.x 格式名 |
+| 功能回归 | `scripts/run_tests.ps1` | 129 个独立构建的单元套件（每套件数十至上百断言） | X3 终态语义误标、pandoc 3.x 格式名 |
 | 动态堆检查 | 同上 `-HardHeap` / `-PageHeap` | 越界写、野 free、双重释放（运行时触发才报） | `np_net_request_win` buf 未初始化 |
 | 静态路径分析 | `cl /analyze`（手工，见下） | 「条件恰好走到边界才触发」的无感缺陷 | `sem_answer` 1 字节越界、预览服务器无上界 fread |
 | 进程级 E2E | `scripts/run_e2e.ps1` | 真实 WinHTTP / 真实 spawn pandoc 的端到端行为 | mock 401/429/5xx→状态映射、密钥 scrub |
@@ -104,7 +104,7 @@ CI 侧 release workflow 在 Windows / macOS / Linux / Android 各平台构建步
 powershell -ExecutionPolicy Bypass -File scripts\quality_gate.ps1 [-HardHeap]
 ```
 
-三阶段：ninja 构建（自动发现 MSVC/SDK 环境）→ 81 套件回归 → 进程级 E2E。
+三阶段：ninja 构建（自动发现 MSVC/SDK 环境）→ 129 套件回归 → 进程级 E2E。
 任一阶段失败即退出非零；`-HardHeap` 透传给两个 runner。
 
 ## 单元回归 run_tests.ps1

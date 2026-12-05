@@ -50,7 +50,7 @@ if (Test-Path (Join-Path $buildDir "build.ninja")) {
     Write-Warning "no build-msvc/build.ninja - run cmake configure first; skipping app build"
 }
 
-# ---- 2. unit regression (81 suites) --------------------------------------
+# ---- 2. unit regression (129 suites) --------------------------------------
 Write-Host "== [2/3] unit regression ==" -ForegroundColor Cyan
 $log = Join-Path $env:TEMP "rapideditor-gate-tests.log"
 powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repo "scripts\run_tests.ps1") @hh *> $log
