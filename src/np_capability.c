@@ -40,6 +40,10 @@ const np_tool_desc_t *np_registry_get(const np_registry_t *r, const char *id) {
     return at >= 0 ? &r->tools[at] : NULL;
 }
 
+const np_tool_desc_t *np_registry_at(const np_registry_t *r, size_t i) {
+    return (r && i < r->count) ? &r->tools[i] : NULL;
+}
+
 size_t np_registry_count(const np_registry_t *r) { return r ? r->count : 0; }
 
 void np_registry_report(np_registry_t *r, const char *id, bool success) {

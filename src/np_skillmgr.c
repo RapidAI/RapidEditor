@@ -420,6 +420,10 @@ size_t np_skill_count(const np_skill_store_t *st) {
     return st ? st->count : 0;
 }
 
+const char *np_skill_store_root(const np_skill_store_t *st) {
+    return st ? st->store_dir : NULL;
+}
+
 const char *np_skill_status_name(np_skill_status_t s) {
     switch (s) {
     case NP_SKILL_OK: return "ok";

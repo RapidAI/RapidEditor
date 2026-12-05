@@ -33,7 +33,12 @@ typedef struct {
 np_ctx_budget_t np_ctx_default_budget(void);
 
 /* Parsed .aiignore-style glob patterns (line-separated). */
-typedef struct np_ignore np_ignore_t;
+#include "np_aiignore.h"
+
+/* Compatibility alias: the S0 context engine now uses the same
+ * .aiignore implementation as the UI. Old callers keep compiling. */
+typedef np_aiignore_t np_ignore_t;
+
 np_ignore_t *np_ignore_create(const char *patterns_text);
 void np_ignore_destroy(np_ignore_t *ig);
 /* Returns true if `path` matches any ignore pattern. */

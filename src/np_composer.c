@@ -18,6 +18,7 @@
 struct np_composer {
     np_registry_t *reg;
     bool reg_owned;
+    const np_aiignore_t *ig;     /* borrowed; owner must outlive the composer */
     np_ctx_budget_t budget;
     np_ctx_audit_t audit;
 
@@ -263,6 +264,10 @@ np_composer_t *np_composer_create(np_registry_t *reg,
     return c;
 }
 
+void np_composer_set_ignore(np_composer_t *c, const np_aiignore_t *ig) {
+    if (c) c->ig = ig;
+}
+
 void np_composer_destroy(np_composer_t *c) {
     if (!c) return;
     clear_result(c);
@@ -416,7 +421,7 @@ bool np_composer_audit(np_composer_t *c, char *out, size_t cap) {
     free(c->ctx_text);
     c->ctx_text = NULL;
     c->ctx_len = 0;
-    if (!np_ctx_build(frags, c->nattach, &c->budget, NULL,
+    if (!np_ctx_build(frags, c->nattach, &c->budget, c->ig,
                       &c->ctx_text, &c->ctx_len, &c->audit)) {
         set_why(c, "上下文打包失败");
         return false;

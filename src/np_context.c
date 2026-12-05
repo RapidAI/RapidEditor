@@ -15,89 +15,22 @@ np_ctx_budget_t np_ctx_default_budget(void) {
 }
 
 /* ---------------- .aiignore ---------------- */
-struct np_ignore {
-    char **patterns;
-    size_t count;
-};
-
-static char lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c; }
-
-/* Simple glob: supports '*' wildcard, case-insensitive, matched against the
- * whole path or its basename. Enough for .aiignore semantics in S0. */
-static bool glob_match(const char *pat, const char *path) {
-    const char *name = strrchr(path, '/');
-    if (!name) name = strrchr(path, '\\');
-    name = name ? name + 1 : path;
-    const char *targets[2] = { path, name };
-    for (int t = 0; t < 2; ++t) {
-        const char *s = targets[t];
-        const char *p = pat;
-        const char *star_pat = NULL;   /* pattern position right after last '*' */
-        const char *star_str = NULL;   /* string position that '*' started at  */
-        while (*s) {
-            if (*p == '*') {
-                star_pat = ++p;        /* everything after the '*'            */
-                star_str = s;
-                continue;
-            }
-            if (*p && lower(*p) == lower(*s)) { p++; s++; continue; }
-            if (star_pat) {            /* backtrack: consume one more char by '*' */
-                star_str++;
-                s = star_str;
-                p = star_pat;
-                continue;
-            }
-            break;
-        }
-        while (*p == '*') p++;
-        if (*p == '\0' && *s == '\0') return true;
-        /* allow trailing '*' to absorb the rest */
-        if (star_pat && *p == '\0') return true;
-    }
-    return false;
-}
+/* The rules live in np_aiignore.c so the UI and the context engine share
+ * one implementation. These three wrappers keep the S0 API intact. */
 
 np_ignore_t *np_ignore_create(const char *patterns_text) {
-    np_ignore_t *ig = (np_ignore_t *)calloc(1, sizeof(*ig));
-    if (!ig) return NULL;
-    if (!patterns_text) return ig;
-    char *copy = (char *)malloc(strlen(patterns_text) + 1);
-    if (!copy) { free(ig); return NULL; }
-    strcpy(copy, patterns_text);
-    /* hand-rolled line split (strtok_r/strtok_s differ across MSVC/POSIX) */
-    char *cur = copy;
-    while (cur && *cur) {
-        char *line = cur;
-        char *eol = strpbrk(cur, "\r\n");
-        if (eol) { *eol = '\0'; cur = eol + 1; while (*cur == '\r' || *cur == '\n') cur++; }
-        else cur = NULL;
-        while (*line == ' ' || *line == '\t') line++;
-        if (!*line || *line == '#') continue;
-        char **p = (char **)realloc(ig->patterns, (ig->count + 1) * sizeof(*p));
-        if (!p) break;
-        ig->patterns = p;
-        ig->patterns[ig->count] = (char *)malloc(strlen(line) + 1);
-        if (ig->patterns[ig->count]) {
-            strcpy(ig->patterns[ig->count], line);
-            ig->count++;
-        }
+    np_aiignore_t *ig = np_aiignore_create();
+    if (ig && !np_aiignore_set_patterns(ig, patterns_text)) {
+        np_aiignore_destroy(ig);
+        ig = NULL;
     }
-    free(copy);
     return ig;
 }
 
-void np_ignore_destroy(np_ignore_t *ig) {
-    if (!ig) return;
-    for (size_t i = 0; i < ig->count; ++i) free(ig->patterns[i]);
-    free(ig->patterns);
-    free(ig);
-}
+void np_ignore_destroy(np_ignore_t *ig) { np_aiignore_destroy(ig); }
 
 bool np_ignore_matches(const np_ignore_t *ig, const char *path) {
-    if (!ig || !path) return false;
-    for (size_t i = 0; i < ig->count; ++i)
-        if (ig->patterns[i] && glob_match(ig->patterns[i], path)) return true;
-    return false;
+    return np_aiignore_matches(ig, path, false);
 }
 
 /* ---------------- track-specific limits ---------------- */
@@ -112,6 +45,23 @@ size_t np_ctx_binary_limit(size_t len, size_t max_bytes, size_t align) {
     if (len <= max_bytes) return len;
     size_t cut = max_bytes - (max_bytes % align);
     return cut;
+}
+
+/* Prefer a semantic cut for text/format tracks: the last newline or
+ * whitespace in a small look-back window, and never a UTF-8 continuation
+ * byte. Binary tracks keep their 16-byte aligned byte window instead. */
+static size_t text_semantic_boundary(const char *s, size_t keep) {
+    if (!s || keep == 0) return 0;
+    size_t win = keep < 64 ? keep : 64;
+    for (size_t i = keep; i > keep - win; --i)
+        if (s[i - 1] == '\n' || s[i - 1] == '\r') return i;
+    for (size_t i = keep; i > keep - win; --i)
+        if (s[i - 1] == ' ' || s[i - 1] == '\t') return i;
+    size_t i = keep;
+    /* A lead byte as the last kept byte means an incomplete UTF-8 sequence. */
+    if (((unsigned char)s[i - 1] & 0xC0) == 0xC0) --i;
+    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) --i;
+    return i;
 }
 
 /* ---------------- context build ---------------- */
@@ -166,6 +116,9 @@ bool np_ctx_build(const np_ctx_fragment_t *frags, size_t nfrags,
         }
         /* combined overall budget */
         if (used + keep > total_budget) keep = used < total_budget ? total_budget - used : 0;
+        if (keep < f->len &&
+            (f->track == NP_TRACK_TEXT || f->track == NP_TRACK_FORMAT))
+            keep = text_semantic_boundary(f->text, keep);
         bool truncated = keep < f->len;
         if (truncated && audit) {
             audit->fragments_truncated++;

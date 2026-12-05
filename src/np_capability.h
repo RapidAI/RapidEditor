@@ -50,6 +50,8 @@ void np_registry_destroy(np_registry_t *r);
 /* Register or replace a tool by id. Returns false on invalid descriptor. */
 bool np_registry_register(np_registry_t *r, const np_tool_desc_t *desc);
 const np_tool_desc_t *np_registry_get(const np_registry_t *r, const char *id);
+/* Read-only view of a registered tool by index (UI listing). */
+const np_tool_desc_t *np_registry_at(const np_registry_t *r, size_t i);
 size_t np_registry_count(const np_registry_t *r);
 
 /* Record an outcome: success raises usage_score and clears fail_streak;

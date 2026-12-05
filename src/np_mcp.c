@@ -1,11 +1,13 @@
 /* np_mcp.c — S1: X6 MCP 工具服务器（见 np_mcp.h）。
  * 纯本地、UI-free、零网络依赖：stdio/HTTP 传输与密钥解析全部注入。 */
 #include "np_mcp.h"
+#include "np_json.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits.h>
 
 #define NP_MCP_JSON_MAX_DEPTH  24
 #define NP_MCP_JSON_MAX_TOKENS 4096
@@ -277,179 +279,76 @@ void np_mcp_sanitize(const char *in, char *out, size_t cap) {
     out[o] = 0;
 }
 
-/* ---------------- 最小 JSON 解析器（从 X9 移植，独立编译） ---------------- */
-typedef struct {
-    const char *s;
-    size_t len, pos, tokens, depth;
-} jp_t;
-static void jws(jp_t *j) {
-    while (j->pos < j->len && isspace((unsigned char)j->s[j->pos])) ++j->pos;
-}
-/* value kind: 0=str 1=obj 2=arr 3=scalar -1=err */
-static int jvalue(jp_t *j, size_t *st, size_t *en) {
-    jws(j);
-    if (j->pos >= j->len || ++j->tokens > NP_MCP_JSON_MAX_TOKENS) return -1;
-    *st = j->pos;
-    char c = j->s[j->pos];
-    if (c == '"') {
-        ++j->pos;
-        while (j->pos < j->len) {
-            char d = j->s[j->pos++];
-            if (d == '\\') { if (j->pos < j->len) ++j->pos; }
-            else if (d == '"') { *en = j->pos; return 0; }
-        }
-        return -1;
-    }
-    if (c == '{' || c == '[') {
-        if (++j->depth > NP_MCP_JSON_MAX_DEPTH) return -1;
-        char close = c == '{' ? '}' : ']';
-        ++j->pos;
-        while (j->pos < j->len) {
-            jws(j);
-            if (j->pos < j->len && j->s[j->pos] == close) {
-                ++j->pos; --j->depth; *en = j->pos;
-                return c == '{' ? 1 : 2;
-            }
-            if (j->pos < j->len && (j->s[j->pos]=='"' || j->s[j->pos]=='{' || j->s[j->pos]=='[')) {
-                size_t a, b;
-                if (jvalue(j, &a, &b) < 0) return -1;
-            } else ++j->pos;
-        }
-        return -1;
-    }
-    while (j->pos < j->len && j->s[j->pos]!=',' && j->s[j->pos]!='}' &&
-           j->s[j->pos]!=']' && !isspace((unsigned char)j->s[j->pos])) ++j->pos;
-    *en = j->pos;
-    return 3;
-}
-static bool jmember(jp_t *j, size_t os, size_t oe, const char *key,
-                    size_t *vs, size_t *ve, int *kind) {
-    size_t p = os + 1;
-    while (p < oe) {
-        p = (size_t)(skip_space(j->s + p, j->s + oe) - j->s);
-        if (p >= oe || j->s[p] != '"') break;
-        size_t ks, ke;
-        jp_t sub = { j->s, oe, p, j->tokens, j->depth };
-        if (jvalue(&sub, &ks, &ke) < 0) return false;
-        j->tokens = sub.tokens;
-        p = (size_t)(skip_space(j->s + ke, j->s + oe) - j->s);
-        if (p >= oe || j->s[p] != ':') { p = ke; continue; }
-        ++p;
-        jp_t vsub = { j->s, oe, p, j->tokens, j->depth };
-        int k = jvalue(&vsub, vs, ve);
-        j->tokens = vsub.tokens; j->depth = vsub.depth;
-        if (k < 0) return false;
-        if (ke >= ks + 2 && strlen(key) == ke - ks - 2 &&
-            memcmp(j->s + ks + 1, key, strlen(key)) == 0) {
-            if (kind) *kind = k;
-            return true;
-        }
-        p = (size_t)(skip_space(j->s + *ve, j->s + oe) - j->s);
-        if (p < oe && j->s[p] == ',') ++p;
-    }
-    return false;
-}
-/* 按点分路径定位节点（对象成员 / 数组下标） */
-static bool jslice(const char *json, size_t json_len, const char *path,
-                   size_t *out_st, size_t *out_len, int *out_kind) {
-    if (!json || !path) return false;
-    jp_t j = { json, json_len, 0, 0, 0 };
-    size_t cs, ce; int kind = jvalue(&j, &cs, &ce);
-    if (kind < 0) return false;
-    if (!path[0]) { *out_st=cs; *out_len=ce-cs; if(out_kind)*out_kind=kind; return true; }
+/* ---------------- JSON helpers: thin wrappers over np_json ----------------
+ * The old X9 scanner kept raw byte spans. Public signatures stay unchanged,
+ * but all semantic parsing now goes through the bounded np_json DOM. Raw span
+ * scanning is only used to hand legacy callers an element they can re-parse. */
+static const np_json_t *mcp_json_path(const np_json_t *root, const char *path) {
+    const np_json_t *cur = root;
+    if (!cur || !path) return NULL;
     char seg[NP_MCP_PATH_CAP];
-    mcopy(seg, sizeof seg, path);
+    if (strlen(path) >= sizeof seg) return NULL;
+    strcpy(seg, path);
     char *ctx = seg;
     while (ctx && *ctx) {
         char *dot = strchr(ctx, '.');
         if (dot) *dot = 0;
-        if (kind == 1) {
-            int nk;
-            if (!jmember(&j, cs, ce, ctx, &cs, &ce, &nk)) return false;
-            kind = nk;
-        } else if (kind == 2) {
+        if (np_json_type(cur) == NP_JSON_OBJECT) {
+            cur = np_json_get(cur, ctx);
+        } else if (np_json_type(cur) == NP_JSON_ARRAY) {
             char *endp = NULL;
             long idx = strtol(ctx, &endp, 10);
-            if (endp == ctx || idx < 0 || *endp) return false;
-            long cur = 0; size_t p = cs + 1; bool found = false;
-            while (p < ce) {
-                p = (size_t)(skip_space(json + p, json + ce) - json);
-                if (p >= ce || json[p] == ']') break;
-                size_t vs, ve; jp_t sub = { json, ce, p, j.tokens, j.depth };
-                int sk = jvalue(&sub, &vs, &ve);
-                if (sk < 0) return false;
-                j.tokens = sub.tokens; j.depth = sub.depth;
-                if (cur == idx) { cs=vs; ce=ve; kind=sk; found=true; break; }
-                ++cur; p = (size_t)(skip_space(json + ve, json + ce) - json);
-                if (p < ce && json[p] == ',') ++p;
-            }
-            if (!found) return false;
-        } else return false;
+            if (endp == ctx || *endp || idx < 0) return NULL;
+            cur = np_json_at(cur, (size_t)idx);
+        } else return NULL;
+        if (!cur) return NULL;
         ctx = dot ? dot + 1 : NULL;
     }
-    *out_st = cs; *out_len = ce - cs;
-    if (out_kind) *out_kind = kind;
-    return true;
+    return cur;
 }
-static bool node_string(const char *json, size_t st, size_t len, char *out, size_t cap) {
-    if (!json || !out || cap == 0) return false;
-    out[0] = 0;
-    size_t end = st + len;
-    if (len == 0 || st >= end) return false;
-    if (json[st] != '"' || end <= st + 1) return false;
-    size_t o = 0;
-    for (size_t i = st + 1; i + 1 < end && o + 1 < cap; ++i) {
-        char ch = json[i];
-        if (ch == '\\' && i + 2 < end) {
-            char d = json[++i];
-            if (d=='n') ch='\n'; else if (d=='r') ch='\r'; else if (d=='t') ch='\t';
-            else if (d=='u') { if (i+4<end) { ch='?'; i+=4; } else ch='?'; }
-            else ch = d;
-        } else if (ch == '"') break;
-        out[o++] = ch;
+
+/* Locate the raw byte span of an array selected by a dotted object-key path.
+ * np_json has already validated the document; this only finds offsets. */
+static bool mcp_raw_array_span(const char *json, size_t len, const char *path,
+                               size_t *out_st, size_t *out_len) {
+    if (!json || !path || !out_st || !out_len || len == 0) return false;
+    char seg[NP_MCP_PATH_CAP];
+    if (strlen(path) >= sizeof seg) return false;
+    strcpy(seg, path);
+    size_t pos = 0;
+    char *ctx = seg;
+    while (ctx && *ctx) {
+        char *dot = strchr(ctx, '.');
+        if (dot) *dot = 0;
+        size_t klen = strlen(ctx);
+        bool found = false;
+        for (size_t i = pos; i + klen + 2 <= len; ++i) {
+            if (json[i] != '"' || i + klen + 1 >= len ||
+                memcmp(json + i + 1, ctx, klen) != 0 || json[i + klen + 1] != '"') continue;
+            i += klen + 1;
+            while (i < len && json[i] != ':') ++i;
+            if (i >= len) return false;
+            ++i;
+            while (i < len && isspace((unsigned char)json[i])) ++i;
+            pos = i;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+        ctx = dot ? dot + 1 : NULL;
     }
-    out[o] = 0;
-    return true;
-}
-void np_mcp_json_escape(const char *s, char *out, size_t cap) {
-    if (!out || cap == 0) return;
-    if (!s) { out[0] = 0; return; }
-    size_t o = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p && o + 6 < cap; ++p) {
-        unsigned char c = *p;
-        if (c == '"') { memcpy(out+o, "\\\"", 2); o += 2; }
-        else if (c == '\\') { memcpy(out+o, "\\\\", 2); o += 2; }
-        else if (c == '\n') { memcpy(out+o, "\\n", 2); o += 2; }
-        else if (c == '\r') { memcpy(out+o, "\\r", 2); o += 2; }
-        else if (c == '\t') { memcpy(out+o, "\\t", 2); o += 2; }
-        else if (c < 0x20) { out[o++] = ' '; }
-        else out[o++] = (char)c;
+    if (pos >= len || json[pos] != '[') return false;
+    size_t depth = 0;
+    for (size_t i = pos; i < len; ++i) {
+        if (json[i] == '[') ++depth;
+        else if (json[i] == ']') {
+            if (--depth == 0) { *out_st = pos; *out_len = i - pos + 1; return true; }
+        }
     }
-    out[o] = 0;
+    return false;
 }
-bool np_mcp_json_string(const char *json, size_t json_len, const char *path,
-                        char *out, size_t cap) {
-    size_t st, len; int kind;
-    if (!jslice(json, json_len, path, &st, &len, &kind)) { if(out&&cap)out[0]=0; return false; }
-    if (kind != 0) { if(out&&cap)out[0]=0; return false; }
-    return node_string(json, st, len, out, cap);
-}
-/* 前置声明：数组元素边界扫描（括号深度 + 字符串/转义状态，不依赖递归 jvalue）。 */
-static bool scan_array_elem(const char *json, size_t end, size_t pos,
-                            size_t *out_st, size_t *out_en);
-int np_mcp_json_array_len(const char *json, size_t json_len, const char *path) {
-    size_t st, len; int kind;
-    if (!jslice(json, json_len, path, &st, &len, &kind) || kind != 2) return -1;
-    size_t end = st + len;      /* 数组节点结束（']' 之后） */
-    size_t p = st + 1; int cnt = 0; size_t vs, ve;
-    while (scan_array_elem(json, end, p, &vs, &ve)) {
-        ++cnt;
-        p = (size_t)(skip_space(json + ve, json + end) - json);
-        if (p < end && json[p] == ',') ++p;
-    }
-    return cnt;
-}
-/* 独立扫描数组元素边界：括号深度 + 字符串/转义状态，不依赖递归 jvalue。 */
+
+/* Walk one element of a raw JSON array, respecting strings and nesting. */
 static bool scan_array_elem(const char *json, size_t end, size_t pos,
                             size_t *out_st, size_t *out_en) {
     pos = (size_t)(skip_space(json + pos, json + end) - json);
@@ -458,7 +357,8 @@ static bool scan_array_elem(const char *json, size_t end, size_t pos,
     char open = json[pos];
     if (open == '{' || open == '[') {
         char close = open == '{' ? '}' : ']';
-        int depth = 0; bool in_str = false;
+        int depth = 0;
+        bool in_str = false;
         for (; pos < end; ++pos) {
             char c = json[pos];
             if (in_str) {
@@ -480,15 +380,66 @@ static bool scan_array_elem(const char *json, size_t end, size_t pos,
     } else {
         while (pos < end && json[pos] != ',' && json[pos] != ']') ++pos;
     }
-    *out_st = st; *out_en = pos;
+    *out_st = st;
+    *out_en = pos;
     return true;
 }
+
+void np_mcp_json_escape(const char *s, char *out, size_t cap) {
+    np_json_escape(s, out, cap);
+}
+
+bool np_mcp_json_string(const char *json, size_t json_len, const char *path,
+                        char *out, size_t cap) {
+    if (out && cap) out[0] = 0;
+    if (!json || !path || !out || cap == 0) return false;
+    np_json_t *root = np_json_parse(json, json_len, NULL, 0);
+    if (!root) return false;
+    const np_json_t *node = mcp_json_path(root, path);
+    const char *text = np_json_str(node);
+    bool ok = false;
+    if (text) {
+        size_t n = np_json_str_len(node);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, text, n);
+        out[n] = 0;
+        ok = true;
+    }
+    np_json_free(root);
+    return ok;
+}
+
+int np_mcp_json_array_len(const char *json, size_t json_len, const char *path) {
+    if (!json || !path) return -1;
+    np_json_t *root = np_json_parse(json, json_len, NULL, 0);
+    if (!root) return -1;
+    const np_json_t *node = mcp_json_path(root, path);
+    int n = -1;
+    if (np_json_type(node) == NP_JSON_ARRAY) {
+        size_t count = np_json_len(node);
+        n = (count > (size_t)INT_MAX) ? -1 : (int)count;
+    }
+    np_json_free(root);
+    return n;
+}
+
 bool np_mcp_json_array_elem(const char *json, size_t json_len, const char *path,
                             int idx, size_t *out_start, size_t *out_len) {
-    size_t st, len; int kind;
-    if (!jslice(json, json_len, path, &st, &len, &kind) || kind != 2 || idx < 0) return false;
+    if (!json || !path || !out_start || !out_len || idx < 0) return false;
+    np_json_t *root = np_json_parse(json, json_len, NULL, 0);
+    if (!root) return false;
+    const np_json_t *node = mcp_json_path(root, path);
+    bool valid = np_json_type(node) == NP_JSON_ARRAY &&
+                 (size_t)idx < np_json_len(node);
+    np_json_free(root);
+    if (!valid) return false;
+
+    size_t st = 0, len = 0;
+    if (!mcp_raw_array_span(json, json_len, path, &st, &len)) return false;
     size_t end = st + len;
-    size_t p = st + 1; int cur = 0; size_t vs, ve;
+    size_t p = st + 1;
+    int cur = 0;
+    size_t vs = 0, ve = 0;
     while (scan_array_elem(json, end, p, &vs, &ve)) {
         if (cur == idx) { *out_start = vs; *out_len = ve - vs; return true; }
         ++cur;
@@ -497,16 +448,28 @@ bool np_mcp_json_array_elem(const char *json, size_t json_len, const char *path,
     }
     return false;
 }
+
 bool np_mcp_json_member_string(const char *json, size_t start, size_t len,
                                const char *key, char *out, size_t cap) {
-    if (!json || !out || cap == 0) return false;
-    out[0] = 0;
-    size_t end = start + len;
-    if (len == 0 || start >= end || json[start] != '{') return false;
-    jp_t j = { json, end, 0, 0, 0 };
-    size_t vs, ve; int kind;
-    if (!jmember(&j, start, end, key, &vs, &ve, &kind) || kind != 0) return false;
-    return node_string(json, vs, ve - vs, out, cap);
+    if (out && cap) out[0] = 0;
+    if (!json || !key || !out || cap == 0 || len == 0) return false;
+    np_json_t *root = np_json_parse(json + start, len, NULL, 0);
+    if (!root || np_json_type(root) != NP_JSON_OBJECT) {
+        if (root) np_json_free(root);
+        return false;
+    }
+    const np_json_t *node = np_json_get(root, key);
+    const char *text = np_json_str(node);
+    bool ok = false;
+    if (text) {
+        size_t n = np_json_str_len(node);
+        if (n >= cap) n = cap - 1;
+        memcpy(out, text, n);
+        out[n] = 0;
+        ok = true;
+    }
+    np_json_free(root);
+    return ok;
 }
 
 /* ---------------- Store ---------------- */

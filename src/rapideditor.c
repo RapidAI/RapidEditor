@@ -25,6 +25,8 @@
 #include "np_latex_templates.h"
 #include "np_zip.h"
 #include "np_net.h"
+#include "np_aiignore.h"
+#include "np_job.h"
 #include "np_toolinstall.h"      /* T3/T4: 工具链下载与隔离安装 */
 #include "np_toolinstall_zip.h"  /* T4: 已校验 zip → 隔离 tool_dir */
 #include "np_tinytex.h"
@@ -51,6 +53,8 @@
 #include "np_binsummary.h"     /* R4: 符号/字符串/导入表摘要（只读解析） */
 #include "np_searchprofile.h"  /* X9: 可配置知识搜索接口（SearchProfile） */
 #include "np_mcp.h"            /* X6: MCP 工具服务器（动态发现/健康检查/不可信输出） */
+#include "np_mcp_runtime.h"    /* 批次 6：MCP → registry / agent loop 接线 */
+#include "np_skill_runtime.h"  /* 批次 7：Skill → registry / agent loop 接线 */
 #include "np_kbidx.h"          /* X10: 混合知识索引与 Context Pack */
 #include "np_hexundo.h"        /* H1: hex 手动编辑多级撤销会话 */
 #include "np_disasm.h"         /* R2: 多架构反汇编视图（注入式解码） */
@@ -905,6 +909,8 @@ typedef struct notepad {
     bool ai_ctx_finds;                  /* include current / in-files results */
     char ai_ctx_sources[16384];         /* assembled optional context block */
     char ai_ctx_summary[256];           /* pre-send "what will be included" */
+    bool ai_use_ctx_engine;             /* runtime switch; false = legacy assembly */
+    size_t ctx_max_chars, ctx_max_bytes, ctx_max_paths;   /* 0 = engine default */
     int  ai_ctx_src_doc;                /* doc index the preview was built for */
     np_ai_action ai_actions[NP_AI_ACTION_MAX];
     int  ai_action_count;
@@ -929,6 +935,12 @@ typedef struct notepad {
     volatile bool ai_cancel;            /* UI sets this to stop a worker */
     volatile long ai_stream_len;        /* bytes received so far (streaming) */
     bool ai_hist_pushed;                /* result already copied into history */
+    /* A1 task model for the AI panel. ai_done stays as the UI-facing
+     * published flag; the Job carries budgets / provenance / event history. */
+    np_job_t *ai_job;
+    bool ai_use_job;                    /* runtime switch; falls back to old state machine */
+    size_t ai_max_output, ai_max_context;
+    int ai_timeout_ms;
 
     /* Inline completion (ghost text after the caret). The editor renders and
      * accepts it (Tab) on its own; here we only decide when to ask the model.
@@ -1033,6 +1045,11 @@ typedef struct notepad {
 
     /* X6: MCP 工具服务器 — 动态发现/健康检查（工具输出不可信） ----------- */
     np_mcp_store_t *mcp_store;          /* 配置注册表（懒加载） */
+    np_registry_t *mcp_registry;        /* 批次 6：MCP 工具的能力注册表 */
+    np_agent_loop_t *mcp_loop;          /* 批次 6：id → 执行器分发表 */
+    np_mcp_runtime_t *mcp_runtime;      /* 批次 6：三者接线层 */
+    double mcp_next_health;             /* 下一次周期健康检查时间 */
+    np_skill_runtime_t *skill_runtime;  /* 批次 7：Skill 接线层（与 MCP 共用 reg/loop） */
     bool dlg_mcp;                       /* 扩展管理器对话框 */
 
     /* X10: 混合知识索引与 Context Pack ------------------------------- */
@@ -5559,9 +5576,67 @@ static void np_ai_strip_code_fence(char *buf, size_t cap) {
     buf[clen] = 0;
 }
 
+/* Start an A1 Job for this AI request. The UI keeps reading ai_done; the
+ * Job adds budgets, provenance and an event history without touching the UI
+ * state machine. ai_use_job allows an instant rollback to the old path. */
+static void np_ai_job_begin(notepad *a) {
+    if (!a->ai_use_job) return;
+    if (a->ai_job) { np_job_destroy(a->ai_job); a->ai_job = NULL; }
+
+    np_budget_t budget;
+    memset(&budget, 0, sizeof budget);
+    budget.max_output_bytes = a->ai_max_output;
+    budget.max_context_bytes = a->ai_max_context;
+    budget.timeout_ms = a->ai_timeout_ms;
+
+    np_provenance_t prov;
+    memset(&prov, 0, sizeof prov);
+    snprintf(prov.tool, sizeof prov.tool, "editor.ai.panel");
+    const char *backend = "custom";
+    if (a->ai_backend == 4) { backend = "maclaw"; snprintf(prov.model, sizeof prov.model, "auto"); }
+    else if (a->ai_backend >= 5) {
+        int idx = a->ai_backend - 5;
+        if (idx >= 0 && idx < a->llm_prov_count) {
+            snprintf(prov.model, sizeof prov.model, "%s", a->llm_prov[idx].model);
+            snprintf(prov.source, sizeof prov.source, "%s", a->llm_prov[idx].url);
+        } else snprintf(prov.source, sizeof prov.source, "provider");
+    } else {
+        snprintf(prov.source, sizeof prov.source, "%s", a->ai_cmd);
+    }
+    if (!prov.source[0]) snprintf(prov.source, sizeof prov.source, "%s", backend);
+    prov.revision = a->ai_target_rev;
+
+    static uint64_t seq = 0;
+    np_track_t track = np_cur(a) && np_cur(a)->is_hex ? NP_TRACK_BINARY : NP_TRACK_TEXT;
+    a->ai_job = np_job_create(++seq, track, NP_JOB_KIND_GENERATE, &budget, &prov);
+    if (!a->ai_job) return;
+    np_job_queue(a->ai_job);
+    np_job_start(a->ai_job);
+}
+
+/* Finalise the Job with the same verdict the UI will show. */
+static void np_ai_job_end(notepad *a, bool ok, bool stopped) {
+    if (!a->ai_job) return;
+    if (stopped) {
+        if (np_job_status(a->ai_job) == NP_JOB_RUNNING ||
+            np_job_status(a->ai_job) == NP_JOB_QUEUED)
+            np_job_cancel(a->ai_job);
+    } else if (ok) {
+        np_job_set_progress(a->ai_job, 100);
+        np_job_finish(a->ai_job);
+    } else {
+        np_job_fail(a->ai_job);
+    }
+}
+
 /* Shared completion bookkeeping: stage the result for hunk decisions and
  * publish it to the UI thread via the volatile state flag. */
 static void np_ai_finish(notepad *a, bool ok) {
+    bool stopped = !ok && a->ai_cancel &&
+        (!a->ai_error[0] || !strcmp(a->ai_error, "已停止") ||
+         !strcmp(a->ai_error, "已取消") ||
+         strstr(a->ai_error, "已停止"));
+    np_ai_job_end(a, ok, stopped);
     if (ok) {
         /* Rewrites / completions / templates are about to be written into
          * the document: unwrap a single surrounding code fence. Q&A results
@@ -5610,6 +5685,11 @@ static bool np_ai_delta_cb(const char *delta, size_t len, void *user) {
     notepad *a = (notepad *)user;
     (void)delta; (void)len;
     a->ai_stream_len = (long)strlen(a->ai_result);
+    if (a->ai_job) {
+        int pct = (int)((a->ai_stream_len * 99) / (a->ai_max_output ? a->ai_max_output : 65536));
+        if (pct > 99) pct = 99;
+        np_job_set_progress(a->ai_job, pct);
+    }
     return !(a->ai_cancel);
 }
 
@@ -5626,14 +5706,15 @@ static size_t np_ctx_app(char *out, size_t cap, size_t o, const char *fmt, ...) 
 
 /* Forward declarations: defined with the file-scan helpers below, but needed
  * here when assembling the opt-in context on the UI thread. */
+static np_aiignore_t *g_aiignore;
 static void np_ignore_load(const char *root);
 static bool np_ignore_check(const char *root, const char *dir,
                             const char *name, bool is_dir);
 
-/* Assemble every opt-in source into one block. Runs on the UI thread so the
- * preview and the request use exactly the same bytes. Long tabs and result
- * lists are capped; the summary tells the user where content was cut. */
-static void np_ai_refresh_sources(notepad *a) {
+/* Rollback path kept behind ai_use_ctx_engine=false. It preserves the old
+ * 4000-byte / 40-hit hand-rolled caps so a config edit can instantly restore
+ * the pre-batch-5 behaviour without reverting the binary. */
+static void np_ai_refresh_sources_legacy(notepad *a) {
     if (!a) return;
     np_doc *cur = np_cur(a);
     size_t o = 0;
@@ -5641,6 +5722,7 @@ static void np_ai_refresh_sources(notepad *a) {
     bool cut = false;
     const char *ign_root = a->side_dir[0] ? a->side_dir : ".";
     np_ignore_load(ign_root);
+    a->ai_ctx_sources[0] = 0;
 
     if (a->ai_ctx_tabs) {
         o = np_ctx_app(a->ai_ctx_sources, sizeof a->ai_ctx_sources, o,
@@ -5732,6 +5814,165 @@ static void np_ai_refresh_sources(notepad *a) {
                " · 约 %zu KB%s", (total + 1023) / 1024,
                cut ? "（过长内容已截取）" : "");
     a->ai_ctx_src_doc = a->active;
+}
+
+/* Assemble every opt-in source into one block. Runs on the UI thread so the
+ * preview and the request use exactly the same bytes. Long tabs and result
+ * lists are capped; the summary tells the user where content was cut. */
+static void np_ai_refresh_sources(notepad *a) {
+    if (!a) return;
+    if (!a->ai_use_ctx_engine) {
+        np_ai_refresh_sources_legacy(a);
+        return;
+    }
+    np_doc *cur = np_cur(a);
+    const char *ign_root = a->side_dir[0] ? a->side_dir : ".";
+    np_ignore_load(ign_root);
+    a->ai_ctx_sources[0] = 0;
+
+    np_ctx_budget_t budget = np_ctx_default_budget();
+    if (a->ctx_max_chars) budget.max_chars = a->ctx_max_chars;
+    if (a->ctx_max_bytes) budget.max_bytes = a->ctx_max_bytes;
+    if (a->ctx_max_paths) budget.max_paths = a->ctx_max_paths;
+    budget.max_chars = NP_MIN(budget.max_chars, sizeof a->ai_ctx_sources - 256);
+
+    /* Build one fragment per source. np_ctx_build owns the budget decision
+     * and the audit; the old hand-rolled 4000-byte / 40-hit caps are gone. */
+    enum { MAX_FRAGS = 96 };
+    np_ctx_fragment_t frags[MAX_FRAGS];
+    char *owned[MAX_FRAGS];
+    size_t nf = 0;
+    memset(frags, 0, sizeof frags);
+    memset(owned, 0, sizeof owned);
+
+#define CTX_ADD_FRAG(track_, src_, txt_) do {                                  \
+        if (nf < MAX_FRAGS && (txt_)) {                                        \
+            frags[nf].track = (track_);                                        \
+            snprintf(frags[nf].source, sizeof frags[nf].source, "%s", (src_));  \
+            frags[nf].text = (txt_);                                           \
+            frags[nf].len = strlen(txt_);                                      \
+            owned[nf] = (txt_);                                                \
+            nf++;                                                              \
+        } else { free((txt_)); }                                               \
+    } while (0)
+
+    if (a->ai_ctx_tabs) {
+        for (int i = 0; i < a->count && nf < MAX_FRAGS; i++) {
+            np_doc *t = a->docs[i];
+            if (!t || t == cur || !t->text) continue;
+            if (t->path[0] && np_ignore_check(ign_root, "", np_base(t->path), false))
+                continue;                       /* private file: never sent */
+            const char *name = t->path[0] ? t->path : t->tab_title;
+            size_t cap = 8192;
+            char *txt = (char *)malloc(cap);
+            if (!txt) break;
+            if (t->is_hex) {
+                /* Binary track: 16-byte-aligned byte window, not a hard
+                 * mid-line cut; the 256 cap keeps the hexdump buffer bounded. */
+                size_t hn = np_ctx_binary_limit((size_t)t->len,
+                                                NP_MIN((size_t)256, budget.max_bytes),
+                                                budget.align_bytes);
+                char hx[4096];
+                np_hexdump_snippet((const unsigned char *)t->text, hn,
+                                   hx, sizeof hx);
+                snprintf(txt, cap, "【%s】(二进制 · 前 %zu 字节)\n%s", name, hn, hx);
+                CTX_ADD_FRAG(NP_TRACK_BINARY, name, txt);
+            } else {
+                snprintf(txt, cap, "【%s】\n%s", name, t->text);
+                CTX_ADD_FRAG(NP_TRACK_TEXT, name, txt);
+            }
+        }
+    }
+    if (a->ai_ctx_finds) {
+        size_t cap = 16384;
+        char *txt = (char *)malloc(cap);
+        if (txt) {
+            size_t o = 0;
+            if (a->hit_count > 0 && a->find_query[0]) {
+                o = (size_t)snprintf(txt, cap, "--- 查找结果 ---\n当前文件「%s」共 %d 处：\n",
+                                     a->find_query, a->hit_count);
+                for (int i = 0; i < a->hit_count && i < 40; i++)
+                    o += (size_t)snprintf(txt + o, cap - o, "第%d行: %s\n",
+                                          a->hits[i].line, a->hits[i].text);
+            } else if (a->ff_hit_count > 0) {
+                o = (size_t)snprintf(txt, cap, "--- 目录搜索 ---\n「%s」共 %d 处：\n",
+                                     a->ff_query, a->ff_hit_count);
+                for (int i = 0; i < a->ff_hit_count && i < 40; i++) {
+                    const np_fhit *h = &a->ff_hits[i];
+                    const char *p = (h->file >= 0 && h->file < a->ff_count)
+                                        ? a->ff_paths[h->file] : "";
+                    o += (size_t)snprintf(txt + o, cap - o, "%s:%d: %s\n",
+                                          p, h->line, h->text);
+                }
+            }
+            if (o) CTX_ADD_FRAG(NP_TRACK_TEXT, "find-results", txt);
+            else free(txt);
+        }
+    }
+
+    /* Batch 7: the AI panel's tool list is no longer hand-coded. Only tools
+     * routed by the capability registry (healthy, authorized, in budget)
+     * are described to the model. */
+    if (a->mcp_registry && nf < MAX_FRAGS) {
+        char ids[16][80];
+        size_t nr = np_registry_route(a->mcp_registry,
+                                      a->ai_inst[0] ? a->ai_inst : "",
+                                      1 << 20, 12, ids, 16);
+        for (size_t i = 0; i < nr && nf < MAX_FRAGS; ++i) {
+            const np_tool_desc_t *d = np_registry_get(a->mcp_registry, ids[i]);
+            if (!d) continue;
+            char *txt = (char *)malloc(512);
+            if (!txt) break;
+            snprintf(txt, 512, "【可用工具】%s — %s（%s）\n",
+                     d->name, d->description[0] ? d->description : "无描述",
+                     np_risk_name(d->risk));
+            CTX_ADD_FRAG(NP_TRACK_TEXT, d->id, txt);
+        }
+    }
+
+    np_ctx_audit_t audit;
+    char *packed = NULL;
+    size_t packed_len = 0;
+    bool built = np_ctx_build(frags, nf, &budget, g_aiignore,
+                              &packed, &packed_len, &audit);
+    for (size_t i = 0; i < nf; i++) free(owned[i]);
+    if (built && packed) {
+        size_t n = NP_MIN(packed_len, sizeof a->ai_ctx_sources - 1);
+        memcpy(a->ai_ctx_sources, packed, n);
+        a->ai_ctx_sources[n] = 0;
+        np_ctx_free_text(packed);
+    }
+
+    /* Pre-send summary keeps the familiar wording but the numbers now come
+     * from the structured audit instead of ad-hoc counters. */
+    size_t main_len = 0;
+    const char *main_label = "全文";
+    if (cur) {
+        int s0 = NP_MIN(cur->caret, cur->anchor), s1 = NP_MAX(cur->caret, cur->anchor);
+        s0 = NP_MAX(0, NP_MIN(s0, cur->len));
+        s1 = NP_MAX(s0, NP_MIN(s1, cur->len));
+        if (a->ai_task == 5) { main_label = "光标附近"; main_len = (size_t)cur->len; }
+        else if (a->ai_ctx == 0 && s1 > s0) {
+            main_label = "当前选区"; main_len = (size_t)(s1 - s0);
+        } else main_len = (size_t)cur->len;
+    }
+    size_t total = main_len + strlen(a->ai_ctx_sources) + strlen(a->ai_extra) +
+                   strlen(a->ai_inst) + strlen(a->ai_prev);
+    size_t so = np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, 0,
+                           "本次发送：%s", main_label);
+    if (a->ai_ctx_tabs) so = np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, so,
+                                        " + 其他标签页(%zu)", audit.fragments_included);
+    if (audit.fragments_ignored) so = np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, so,
+                                        " [.aiignore 排除 %zu]", audit.fragments_ignored);
+    if (a->ai_ctx_finds) so = np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, so,
+                                        " + 查找结果");
+    if (a->ai_extra[0]) so = np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, so,
+                                        " + 编译日志");
+    np_ctx_app(a->ai_ctx_summary, sizeof a->ai_ctx_summary, so,
+               " · 约 %zu KB%s", (total + 1023) / 1024,
+               audit.fragments_truncated ? "（过长内容已截取）" : "");
+    a->ai_ctx_src_doc = a->active;
+#undef CTX_ADD_FRAG
 }
 
 /* One prompt builder shared by all three backends, so an extra context
@@ -6239,6 +6480,7 @@ static void np_ai_start(notepad *a) {
         }
         a->ai_result[0] = 0; a->ai_error[0] = 0;
         a->ai_done = 1;                          /* running */
+        np_ai_job_begin(a);
         NP_BEGIN_THREAD(np_ai_maclaw_worker, a);
         return;
     }
@@ -6258,6 +6500,7 @@ static void np_ai_start(notepad *a) {
         }
         a->ai_result[0] = 0; a->ai_error[0] = 0;
         a->ai_done = 1;
+        np_ai_job_begin(a);
         NP_BEGIN_THREAD(np_ai_openai_worker, a);
         return;
     }
@@ -6287,6 +6530,7 @@ static void np_ai_start(notepad *a) {
 #endif
     a->ai_result[0] = 0; a->ai_error[0] = 0;
     a->ai_done = 1;                              /* running */
+    np_ai_job_begin(a);
     NP_BEGIN_THREAD(np_ai_worker, a);
 }
 
@@ -6839,102 +7083,36 @@ static bool np_pattern_match(const char *pats, const char *name) {
  * "other tabs" context. Supported syntax: # comments, a trailing / to mark a
  * directory-only rule, *.ext, and * / ? wildcards. A bare name matches at any
  * depth, which is what most people expect from a compact ignore file. */
-#define NP_IGNORE_MAX 160
-typedef struct {
-    char pat[256];
-    bool dir_only;
-} np_ignore_rule;
-
-static np_ignore_rule ai_ignore[NP_IGNORE_MAX];
-static int ai_ignore_count;
-static char ai_ignore_root[NP_PATH_CAP];
-static time_t ai_ignore_mtime;          /* reload if .aiignore is edited in place */
-
-/* Normalize path separators to '/' and lowercase so Windows and POSIX scans
- * match the same rules; rules are written with '/' in .aiignore by convention. */
-static void np_ignore_norm(char *s) {
-    for (; *s; s++) {
-        if (*s == '\\') *s = '/';
-        else *s = (char)tolower((unsigned char)*s);
-    }
+/* .aiignore: single implementation shared with the S0 context engine and
+ * Composer. Thin wrappers keep the existing call sites unchanged. */
+#ifdef _WIN32
+static FILE *re_fopen_utf8_ai(const char *path, const char *mode, void *user) {
+    (void)user;
+    wchar_t wp[2048], wm[16];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 2048) <= 0) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 16) <= 0) return NULL;
+    return _wfopen(wp, wm);
 }
-
-static const char *np_rel_path(const char *root, const char *full) {
-    size_t n = root ? strlen(root) : 0;
-    if (n && full && !strncmp(full, root, n) &&
-        (full[n] == '/' || full[n] == '\\')) {
-        const char *p = full + n;
-        while (*p == '/' || *p == '\\') p++;
-        return p;
-    }
-    return full ? full : "";
+static time_t re_mtime_utf8_ai(const char *path, void *user) {
+    (void)user;
+    return np_file_mtime(path);
 }
+#endif
 
 static void np_ignore_load(const char *root) {
-    if (!root || !*root) root = ".";
-    char path[NP_PATH_CAP];
-    np_dir_join(path, sizeof path, root, ".aiignore");
-    struct stat st;
-    time_t mt = stat(path, &st) == 0 ? st.st_mtime : 0;
-    /* Reload when the workspace changes OR the ignore file is edited. */
-    if (ai_ignore_root[0] && !strcmp(ai_ignore_root, root) &&
-        ai_ignore_mtime == mt) return;
-    snprintf(ai_ignore_root, sizeof ai_ignore_root, "%s", root);
-    ai_ignore_mtime = mt;
-    ai_ignore_count = 0;
-    FILE *f = np_fopen_utf8(path, "rb");
-    if (!f) return;
-    char line[600];
-    while (fgets(line, sizeof line, f)) {
-        size_t n = strlen(line);
-        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-        while (n && (line[0] == ' ' || line[0] == '\t')) {
-            memmove(line, line + 1, n);
-            n--;
-        }
-        if (!n || line[0] == '#') continue;
-        bool dir_only = false;
-        if (line[n - 1] == '/') { line[--n] = 0; dir_only = true; }
-        if (!n || ai_ignore_count >= NP_IGNORE_MAX) continue;
-        np_ignore_rule *r = &ai_ignore[ai_ignore_count++];
-        snprintf(r->pat, sizeof r->pat, "%s", line);
-        np_ignore_norm(r->pat);
-        r->dir_only = dir_only;
+    if (!g_aiignore) {
+        g_aiignore = np_aiignore_create();
+        if (!g_aiignore) return;
+#ifdef _WIN32
+        np_aiignore_set_io(g_aiignore, re_fopen_utf8_ai, re_mtime_utf8_ai, NULL);
+#endif
     }
-    fclose(f);
+    np_aiignore_load(g_aiignore, root);
 }
 
 static bool np_ignore_check(const char *root, const char *dir,
                             const char *name, bool is_dir) {
-    if (!ai_ignore_count || !name) return false;
-    char rel[NP_PATH_CAP];
-    const char *rd = np_rel_path(root, dir ? dir : "");
-    if (rd[0]) snprintf(rel, sizeof rel, "%s/%s", rd, name);
-    else snprintf(rel, sizeof rel, "%s", name);
-    np_ignore_norm(rel);
-    char lname[NP_PATH_CAP];
-    snprintf(lname, sizeof lname, "%s", name);
-    np_ignore_norm(lname);
-
-    for (int i = 0; i < ai_ignore_count; i++) {
-        const np_ignore_rule *r = &ai_ignore[i];
-        if (r->dir_only && !is_dir) continue;
-        const char *p = r->pat;
-        if (p[0] == '*' && p[1] == '.') {
-            size_t ext = strlen(p + 1), nl = strlen(lname);
-            if (nl >= ext && !strcmp(lname + nl - ext, p + 1)) return true;
-        } else if (strchr(p, '/')) {
-            size_t pl = strlen(p), rl = strlen(rel);
-            if (!strcmp(rel, p)) return true;
-            if (rl > pl && rel[rl - pl - 1] == '/' && !strcmp(rel + rl - pl, p)) return true;
-        } else if (strchr(p, '*') || strchr(p, '?')) {
-            /* np_wild is already case-insensitive; rules are lowercased. */
-            if (np_wild(p, lname) || np_wild(p, rel)) return true;
-        } else if (!strcmp(lname, p)) {
-            return true;
-        }
-    }
-    return false;
+    return np_aiignore_check(g_aiignore, root, dir, name, is_dir);
 }
 
 /* Directories whose contents are skipped during a find-in-files sweep. */
@@ -7158,7 +7336,7 @@ static void np_sem_build_prompt(notepad *a) {
     snprintf(a->sem_summary, sizeof a->sem_summary,
              "扫描 %d 个目录 / %d 个文件，送入 %d 个候选文件%s",
              a->ff_dirs_seen, a->ff_files_seen, a->ff_count,
-             ai_ignore_count ? " · .aiignore 已生效" : "");
+             np_aiignore_count(g_aiignore) ? " · .aiignore 已生效" : "");
 }
 
 /* Read the real text of line N from a candidate file (1-based). */
@@ -8092,14 +8270,32 @@ static void np_mcp_store_persist(notepad *a) {
     if (!np_mcp_store_save(a->mcp_store, path))
         np_toast(a, "保存 MCP 配置失败", "检查 auth_ref 是否含明文密钥，或目录不可写", CUI_TONE_WARNING);
 }
-/* MCP 传输适配：stdio/HTTP 服务器均无内置进程/网络直连权限，UI 层只提供
- * 注入点。真实 stdio 子进程与 HTTP 调用需在后台线程按 profile 实现；本适配
- * 默认失败（fail-closed），避免 UI 线程阻塞与未验工具被误调用。 */
+/* 鉴权引用解析：仅 env:NAME 从环境变量取（不落盘/不进日志）；其余 NULL。 */
+static const char *np_mcp_ui_resolve(const char *auth_ref, void *user);
+
+/* MCP 传输适配。HTTP 走已审计的 np_net_post_json，并先过 MCP 域名门禁与
+ * 企业离线沙箱策略；stdio 子进程仍 fail-closed（UI 线程不 spawn 未知命令）。
+ * 调用方负责把发现/健康检查放到合适的时机，避免长超时阻塞 UI。 */
 static bool np_mcp_ui_transport(const np_mcp_server_t *srv, const char *req,
                                 char *out_resp, size_t out_cap, void *user) {
-    (void)srv; (void)req; (void)user;
-    if (out_resp && out_cap) out_resp[0] = 0;
-    return false;   /* 未连接真实 MCP 服务器：健康检查/发现会安全失败并禁用 */
+    if (!srv || !req || !out_resp || out_cap == 0) return false;
+    out_resp[0] = 0;
+    if (srv->transport != NP_MCP_HTTP) return false;   /* stdio: fail-closed */
+    if (!np_mcp_domain_allowed(srv, srv->endpoint)) return false;
+    notepad *a = (notepad *)user;
+    if (a && np_sb_check_url(&a->sb_policy, srv->endpoint) != NP_SB_ALLOW)
+        return false;
+    const char *bearer = np_mcp_ui_resolve(srv->auth_ref, user);
+    np_net_opts o; memset(&o, 0, sizeof o);
+    o.timeout_sec = srv->timeout_sec > 0 ? srv->timeout_sec : 15;
+    int status = 0;
+    char *body = np_net_post_json(srv->endpoint, bearer, req, &o, &status);
+    if (!body) return false;
+    size_t n = strlen(body);
+    if (n >= out_cap) { free(body); return false; }
+    memcpy(out_resp, body, n + 1);
+    free(body);
+    return true;
 }
 /* 鉴权引用解析：仅 env:NAME 从环境变量取（不落盘/不进日志）；其余 NULL。 */
 static const char *np_mcp_ui_resolve(const char *auth_ref, void *user) {
@@ -8108,6 +8304,44 @@ static const char *np_mcp_ui_resolve(const char *auth_ref, void *user) {
         return getenv(auth_ref + 4);
     return NULL;
 }
+
+/* 批次 6：懒创建 MCP 接线层。registry / agent loop / store 全部是长生命周期
+ * borrow 关系，生命周期统一挂在 notepad 上。 */
+static np_mcp_runtime_t *np_mcp_runtime_get(notepad *a) {
+    if (!a) return NULL;
+    if (!a->mcp_runtime) {
+        np_mcp_store_t *st = np_mcp_store_get(a);
+        a->mcp_registry = np_registry_create();
+        a->mcp_loop = np_agent_loop_create();
+        a->mcp_runtime = np_mcp_runtime_create(st, a->mcp_registry, a->mcp_loop);
+        if (!a->mcp_runtime) {
+            np_agent_loop_destroy(a->mcp_loop); a->mcp_loop = NULL;
+            np_registry_destroy(a->mcp_registry); a->mcp_registry = NULL;
+            return NULL;
+        }
+        np_mcp_runtime_set_transport(a->mcp_runtime, np_mcp_ui_transport,
+                                     np_mcp_ui_resolve, a);
+        /* Startup discovery: one immediate pass for already-enabled servers. */
+        np_mcp_runtime_discover_all(a->mcp_runtime);
+        a->mcp_next_health = (double)time(NULL) + 60.0;
+    }
+    return a->mcp_runtime;
+}
+
+/* 批次 7：Skill 与 MCP 共用同一 registry / agent loop，避免两套工具面。 */
+static np_skill_runtime_t *np_skill_runtime_get(notepad *a) {
+    if (!a || !a->x3_store) return NULL;
+    if (!a->skill_runtime) {
+        if (!np_mcp_runtime_get(a)) return NULL;
+        a->skill_runtime = np_skill_runtime_create(a->x3_store,
+                                                    a->mcp_registry,
+                                                    a->mcp_loop);
+        if (!a->skill_runtime) return NULL;
+    }
+    np_skill_runtime_sync(a->skill_runtime);
+    return a->skill_runtime;
+}
+
 /* 文档转换桥接 UI 适配：把 argv 向量安全拼为本地命令字符串并经 _popen
  * 执行。core 已拒绝所有 shell 元字符且 argv 模板内置，这里仍对每个 token
  * 加双引号并转义内部引号；只传本地路径，不上传任何文档内容。失败一律
@@ -8579,13 +8813,45 @@ static void np_x3search_dialog(notepad *a, cui_ctx *ui) {
                          CUI_TONE_WARNING);
             }
         }
+
+        /* 批次 7：已安装技能直接暴露启停/卸载，并与能力注册表同步。
+         * Skill 的“执行”只读取 SKILL.md 到模型上下文，不运行 entry 命令。 */
+        cui_separator(ui);
+        cui_text(ui, "已安装技能（可路由到 AI 工具面）", .size = 13,
+                 .font = CUI_FONT_MEDIUM);
+        if (a->x3_store) {
+            np_skill_t items[NP_SKILL_MAX];
+            size_t n = np_skill_list(a->x3_store, items, NP_SKILL_MAX);
+            if (!n) cui_text(ui, "尚未安装技能。", .size = 11,
+                             .color = CUI_COLOR_TEXT_MUTED);
+            for (size_t i = 0; i < n; ++i) {
+                const np_skill_t *s = &items[i];
+                snprintf(line, sizeof line, "%s %s · %s · %s",
+                         s->name, s->version, s->description,
+                         s->enabled ? "启用" : "停用");
+                cui_row(ui, .width = CUI_FILL, .gap = 6) {
+                    cui_text(ui, line, .size = 11, .width = CUI_FILL);
+                    if (cui_button(ui, s->enabled ? "停用" : "启用", .size = CUI_SIZE_SM)) {
+                        np_skill_set_enabled(a->x3_store, s->name, !s->enabled);
+                        np_skill_runtime_get(a);
+                    }
+                    if (cui_button(ui, "卸载", .size = CUI_SIZE_SM)) {
+                        np_skill_status_t us = np_skill_uninstall(a->x3_store, s->name);
+                        np_skill_runtime_get(a);
+                        np_toast(a, us == NP_SKILL_OK ? "已卸载" : "卸载失败",
+                                 np_skill_status_name(us),
+                                 us == NP_SKILL_OK ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                    }
+                }
+            }
+        }
     }
 }
 
 static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
     if (!a->dlg_mcp) return;
     np_mcp_store_t *st = np_mcp_store_get(a);
-    cui_dialog(ui, "MCP 工具服务器（扩展管理）", &a->dlg_mcp,
+    cui_dialog(ui, "MCP 工具服务器（发现 · 授权 · 调用）", &a->dlg_mcp,
                .description = "配置本地 stdio 或远程 HTTP 工具服务器：启动时发现工具、周期健康检查；"
                               "工具输出按不可信文本脱敏处理，写工具默认禁调用。鉴权只存引用名（keychain:/env:/vault:），"
                               "明文密钥永不写入配置；HTTP 域名白名单为空即拒绝。",
@@ -8624,10 +8890,51 @@ static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
                 }
             }
         }
-        if (cui_button(ui, "＋ 新增 MCP 服务器", .size = CUI_SIZE_SM)) {
-            np_mcp_server_t ns; memset(&ns, 0, sizeof ns);
-            ns.transport = NP_MCP_STDIO; ns.enabled = true; ns.timeout_sec = 15;
-            a->mcp_form = ns; a->mcp_edit = -2; a->mcp_test_done = false;
+        cui_row(ui, .width = CUI_FILL, .gap = 6) {
+            if (cui_button(ui, "＋ 新增 MCP 服务器", .size = CUI_SIZE_SM)) {
+                np_mcp_server_t ns; memset(&ns, 0, sizeof ns);
+                ns.transport = NP_MCP_STDIO; ns.enabled = true; ns.timeout_sec = 15;
+                a->mcp_form = ns; a->mcp_edit = -2; a->mcp_test_done = false;
+            }
+            if (cui_button(ui, "立即发现并接入", .size = CUI_SIZE_SM)) {
+                np_mcp_runtime_t *rt = np_mcp_runtime_get(a);
+                if (rt) {
+                    size_t n = np_mcp_runtime_discover_all(rt);
+                    a->mcp_next_health = (double)time(NULL) + 60.0;
+                    np_toast(a, "MCP 工具发现完成",
+                             n ? "已接入能力注册表；写工具需显式授权" :
+                               "没有可用工具：检查服务器状态、域名白名单与鉴权引用",
+                             n ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                }
+            }
+        }
+        if (a->mcp_registry && a->mcp_runtime) {
+            char line[160];
+            snprintf(line, sizeof line, "已接入工具 %zu 个（注册表 %zu 个）",
+                     np_agent_loop_bound_count(a->mcp_loop),
+                     np_registry_count(a->mcp_registry));
+            cui_text(ui, line, .size = 11);
+            /* Explicit authorization is user-owned. The runtime gate refuses
+             * to grant write tools while the server has allow_write=false. */
+            for (size_t si = 0; si < np_mcp_count(st); ++si) {
+                const np_mcp_server_t *srv = np_mcp_at(st, si);
+                if (!srv) continue;
+                for (size_t ti = 0; ti < np_mcp_tool_count(st, srv->name); ++ti) {
+                    const np_mcp_tool_t *tool = np_mcp_tool_at(st, srv->name, ti);
+                    np_tool_desc_t derived;
+                    if (!tool || !np_mcp_runtime_derive(srv, tool, &derived)) continue;
+                    const np_tool_desc_t *reg = np_registry_get(a->mcp_registry, derived.id);
+                    if (!reg) continue;
+                    bool allowed = reg->authorized;
+                    char row[256];
+                    snprintf(row, sizeof row, "%s · %s · %s", derived.id,
+                             np_risk_name(reg->risk), reg->health ? "健康" : "降级");
+                    if (cui_checkbox(ui, row, &allowed) &&
+                        !np_mcp_runtime_set_authorized(a->mcp_runtime, derived.id, allowed))
+                        np_toast(a, "工具授权未生效",
+                                 "写工具需先在服务器设置中开启 allow_write", CUI_TONE_WARNING);
+                }
+            }
         }
 
         cui_separator(ui);
@@ -9266,12 +9573,12 @@ static void np_ti_dialog(notepad *a, cui_ctx *ui) {
         cui_text(ui, a->ti_pick_show, .size = 12, .color = CUI_COLOR_TEXT_MUTED);
 
         cui_separator(ui);
-        cui_text(ui, "T6 · AI 工具选择与计划卡", .size = 13, .font = CUI_FONT_MEDIUM);
-        cui_text(ui, "AI 依任务与架构从 T2 白名单候选里选工具，生成「将自动安装 X 并调用 Y」计划；首次总授权后后台执行、不再逐步询问。本面板只生成计划，不执行安装。",
+        cui_text(ui, "T6 · 工具选择与计划卡（规则式 · AI 决策需外部回填）", .size = 13, .font = CUI_FONT_MEDIUM);
+        cui_text(ui, "规则依任务与架构从 T2 白名单候选里选工具（不调用模型；AI 决策需把外部结果回填到 t6-ai），生成「将自动安装 X 并调用 Y」计划；首次总授权后后台执行、不再逐步询问。本面板只生成计划，不执行安装。",
                  .size = 11, .nowrap = false, .color = CUI_COLOR_TEXT_MUTED);
         cui_row(ui, .width = CUI_FILL, .gap = 6) {
             cui_checkbox(ui, "已获首次总授权（允许自动准备分析工具）", &a->t6_total_granted);
-            if (cui_button(ui, "AI 选择工具", .size = CUI_SIZE_SM))
+            if (cui_button(ui, "AI 选择工具（决策需外部回填）", .size = CUI_SIZE_SM))
                 np_t6_decide_ui(a, "decompile");
             if (cui_button(ui, "复制计划上下文", .size = CUI_SIZE_SM))
                 np_t6_copy_ctx_ui(a);
@@ -9711,6 +10018,14 @@ static void np_config_load(notepad *a) {
         }
         else if (!strcmp(key, "ai_ctx_finds")) a->ai_ctx_finds = atoi(val) != 0;
         else if (!strcmp(key, "ai_backend")) { int v = atoi(val); if (v >= 0 && v <= 12) a->ai_backend = v; }
+        else if (!strcmp(key, "ai_use_job")) a->ai_use_job = atoi(val) != 0;
+        else if (!strcmp(key, "ai_use_ctx_engine")) a->ai_use_ctx_engine = atoi(val) != 0;
+        else if (!strcmp(key, "ai_max_output")) { long v = atol(val); if (v >= 4096) a->ai_max_output = (size_t)v; }
+        else if (!strcmp(key, "ai_max_context")) { long v = atol(val); if (v >= 1024) a->ai_max_context = (size_t)v; }
+        else if (!strcmp(key, "ai_timeout_ms")) { int v = atoi(val); if (v >= 1000) a->ai_timeout_ms = v; }
+        else if (!strcmp(key, "ctx_max_chars")) { long v = atol(val); if (v >= 1024) a->ctx_max_chars = (size_t)v; }
+        else if (!strcmp(key, "ctx_max_bytes")) { long v = atol(val); if (v >= 256) a->ctx_max_bytes = (size_t)v; }
+        else if (!strcmp(key, "ctx_max_paths")) { long v = atol(val); if (v >= 1) a->ctx_max_paths = (size_t)v; }
         else if (!strncmp(key, "aiact", 5) && strchr(key + 5, '_')) {
             int idx = atoi(key + 5);
             const char *field = strchr(key + 5, '_') + 1;
@@ -9893,12 +10208,17 @@ static void np_config_save(notepad *a) {
             a->tidy_indent ? 1 : 0, a->tidy_join ? 1 : 0,
             a->tidy_trim ? 1 : 0, a->tidy_spaces);
     fprintf(f, "font_latin=%s\nfont_cjk=%s\n", a->font_latin_name, a->font_cjk_name);
-    fprintf(f, "ai_cmd=%s\nai_inst=%s\nai_task=%d\nai_ctx=%d\nai_backend=%d\nai_ctx_tabs=%d\nai_ctx_finds=%d\nai_inline=%d\nai_inline_delay=%d\n",
+    fprintf(f, "ai_cmd=%s\nai_inst=%s\nai_task=%d\nai_ctx=%d\nai_backend=%d\nai_ctx_tabs=%d\nai_ctx_finds=%d\nai_inline=%d\nai_inline_delay=%d\nai_use_job=%d\nai_use_ctx_engine=%d\nai_max_output=%u\nai_max_context=%u\nai_timeout_ms=%d\nctx_max_chars=%u\nctx_max_bytes=%u\nctx_max_paths=%u\n",
             np_cfg_one_line(a->ai_cmd, cfgline1, sizeof cfgline1),
             np_cfg_one_line(a->ai_inst, cfgline2, sizeof cfgline2),
             a->ai_task, a->ai_ctx, a->ai_backend,
             a->ai_ctx_tabs ? 1 : 0, a->ai_ctx_finds ? 1 : 0,
-            a->ai_inline ? 1 : 0, a->inline_delay);
+            a->ai_inline ? 1 : 0, a->inline_delay,
+            a->ai_use_job ? 1 : 0, a->ai_use_ctx_engine ? 1 : 0,
+            (unsigned)a->ai_max_output,
+            (unsigned)a->ai_max_context, a->ai_timeout_ms,
+            (unsigned)a->ctx_max_chars, (unsigned)a->ctx_max_bytes,
+            (unsigned)a->ctx_max_paths);
     for (int i = 0; i < a->ai_action_count && i < NP_AI_ACTION_MAX; i++) {
         const np_ai_action *act = &a->ai_actions[i];
         char c3meta[NP_C3_FILETYPES_CAP + NP_C3_MAGIC_CAP + NP_C3_NAME_CAP];
@@ -14068,7 +14388,7 @@ static void np_agent_panel_dock(cui_ctx *ui, notepad *a, np_doc *d)
     (void)d;
     cui_scroll(ui, "np-agent-scroll") {
         cui_row(ui, .width = CUI_FILL, .gap = 6) {
-            cui_text(ui, "本地 Agent 会话（C2 · 多轮 + 写门禁 + 变更回读）",
+            cui_text(ui, "会话记录与写门禁（C2 · 多轮 + 变更回读；无模型参与）",
                      .size = 13, .font = CUI_FONT_MEDIUM);
             if (cui_button(ui, "关闭", .size = CUI_SIZE_SM)) {
                 a->show_agent = false;
@@ -16415,6 +16735,10 @@ static void np_ai_panel(cui_ctx *ui, notepad *a, np_doc *d) {
                 if (st == 1) {
                     if (cui_button(ui, "停止", .variant = CUI_BUTTON_GHOST))
                         a->ai_cancel = true;
+                        if (a->ai_job &&
+                            (np_job_status(a->ai_job) == NP_JOB_RUNNING ||
+                             np_job_status(a->ai_job) == NP_JOB_QUEUED))
+                            np_job_cancel(a->ai_job);
                 } else {
                     if (cui_button(ui, "重试", .variant = CUI_BUTTON_GHOST)) {
                         np_ai_start(a);
@@ -16955,6 +17279,13 @@ static void np_frame(cui_ctx *ui, void *user) {
     a->ui = ui;
     np_apply_theme(ui, a);
 
+    /* Batch 6: periodic MCP health pass. Failures are accumulated inside
+     * np_mcp and withdraw tools from the registry after NP_MCP_FAIL_LIMIT. */
+    if (a->mcp_runtime && (double)time(NULL) >= a->mcp_next_health) {
+        a->mcp_next_health = (double)time(NULL) + 60.0;
+        np_mcp_runtime_health_all(a->mcp_runtime);
+    }
+
     if (!a->boot_done) {
         a->boot_done = true;
         np_load_fonts(ui, a);
@@ -16976,6 +17307,10 @@ static void np_frame(cui_ctx *ui, void *user) {
         np_install_close_hook();
 #endif
         np_webview_boot(a);      /* async: bring up native WebView for HTML preview */
+        /* Batch 6/7: one immediate MCP discovery pass, then publish installed
+         * Skills into the same capability registry. */
+        np_mcp_runtime_get(a);
+        np_skill_runtime_get(a);
         a->quiet = true;
         for (int i = 0; i < a->startup_count; i++) {
             if (!strncmp(a->startup[i], "draft:", 6)) {
@@ -17529,7 +17864,7 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "AI 助手", .icon = CUI_ICON_SPARKLES,
                                   .checked = a->show_ai))
                     a->show_ai = !a->show_ai;
-                if (cui_menu_item(ui, "AI 工作台（任务表单）", .icon = CUI_ICON_SPARKLES,
+                if (cui_menu_item(ui, "AI 工作台（任务表单 · 规则式 · 不调用模型）", .icon = CUI_ICON_SPARKLES,
                                   .checked = a->show_workbench))
                     a->show_workbench = !a->show_workbench;
                 if (cui_menu_item(ui, "maclaw 官方服务登录…", .icon = CUI_ICON_SPARKLES))
@@ -17585,7 +17920,7 @@ static void np_frame(cui_ctx *ui, void *user) {
                 if (cui_menu_item(ui, "诊断 → 修复闭环（B4）", .icon = CUI_ICON_SPARKLES,
                                   .checked = a->show_b4))
                     a->show_b4 = !a->show_b4;
-                if (cui_menu_item(ui, "本地 Agent 会话（C2）", .icon = CUI_ICON_SERVER,
+                if (cui_menu_item(ui, "会话记录与写门禁（C2）", .icon = CUI_ICON_SERVER,
                                   .checked = a->show_agent))
                     a->show_agent = !a->show_agent;
                 if (cui_menu_item(ui, "审计 · 许可 · 回滚（T8）", .icon = CUI_ICON_HISTORY,
@@ -18568,6 +18903,12 @@ int main(int argc, char **argv) {
     g.c4_query[0] = '\0';
     g.show_c4 = false;
     g.inline_delay = 1;
+    /* A1 job defaults; config can override any of these. */
+    g.ai_use_job = true;
+    g.ai_use_ctx_engine = true;
+    g.ai_max_output = 65536;
+    g.ai_max_context = 24000;
+    g.ai_timeout_ms = 180000;
     g.out_ratio = 0.76f;
     g.side_tab = 0;
     g.out_tab = 1;           /* start on the message log */
@@ -18668,5 +19009,11 @@ int main(int argc, char **argv) {
     np_preview_stop_http(&g);
     np_mmv_release_tex(&g);
     np_tex_job_free(&g.tex_job);
+    /* Batch 6: runtime borrows registry / loop / store; free in that order. */
+    np_skill_runtime_destroy(g.skill_runtime); g.skill_runtime = NULL;
+    np_mcp_runtime_destroy(g.mcp_runtime); g.mcp_runtime = NULL;
+    np_agent_loop_destroy(g.mcp_loop);     g.mcp_loop = NULL;
+    np_registry_destroy(g.mcp_registry);   g.mcp_registry = NULL;
+    np_mcp_store_destroy(g.mcp_store);     g.mcp_store = NULL;
     return rc;
 }

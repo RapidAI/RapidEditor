@@ -58,7 +58,8 @@ typedef enum {
     NP_JOB_KIND_ANALYZE,
     NP_JOB_KIND_SEARCH,
     NP_JOB_KIND_INSTALL,
-    NP_JOB_KIND_DECOMPILE
+    NP_JOB_KIND_DECOMPILE,
+    NP_JOB_KIND_GENERATE       /* pure text answer: rewrite / translate / Q&A */
 } np_job_kind_t;
 
 const char *np_job_kind_name(np_job_kind_t k);

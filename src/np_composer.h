@@ -77,6 +77,10 @@ np_composer_t *np_composer_create(np_registry_t *reg,
                                   const np_ctx_budget_t *budget);
 void np_composer_destroy(np_composer_t *c);
 
+/* Borrow a .aiignore instance for context packing. Without this, composer
+ * attachments bypass .aiignore entirely. The instance must outlive `c`. */
+void np_composer_set_ignore(np_composer_t *c, const np_aiignore_t *ig);
+
 /* 绑定当前文档（深拷贝）。会清空上一次 Job/Patch/上下文，但保留 reg 与预算。 */
 void np_composer_bind(np_composer_t *c, const char *path, np_track_t track,
                       uint64_t revision, const unsigned char *data, size_t len);

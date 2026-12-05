@@ -169,7 +169,9 @@ static bool tt_on_path(const char *exe, char *out, size_t cap) {
 }
 
 bool np_tinytex_engine(char *out, size_t cap) {
-    if (out && cap) out[0] = 0;
+    /* Fail closed: a truncated command/path is worse than no engine. */
+    if (!out || cap < 32) return false;
+    out[0] = 0;
     /* PATH first — a full TeX Live install should win over our private copy. */
     if (tt_on_path("xelatex", out, cap) || tt_on_path("pdflatex", out, cap))
         return true;

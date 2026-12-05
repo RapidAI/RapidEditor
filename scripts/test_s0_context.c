@@ -97,9 +97,55 @@ static int test_context(void) {
     return 0;
 }
 
+/* Batch 5 acceptance: an over-budget multi-fragment pack records how much
+ * was dropped and cuts text at a semantic boundary, not mid-token. */
+static int test_budget_overflow(void) {
+    np_ctx_budget_t b = np_ctx_default_budget();
+    b.max_chars = 40;
+    b.max_bytes = 16;
+
+    char t1[] = "aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc\ndddddddddd\n";
+    char t2[] = "second-source-with-a-very-long-line-that-must-be-cut\n";
+    np_ctx_fragment_t frags[2];
+    memset(frags, 0, sizeof frags);
+    frags[0].track = NP_TRACK_TEXT; strcpy(frags[0].source, "one.txt");
+    frags[0].text = t1; frags[0].len = strlen(t1);
+    frags[1].track = NP_TRACK_TEXT; strcpy(frags[1].source, "two.txt");
+    frags[1].text = t2; frags[1].len = strlen(t2);
+
+    char *out = NULL; size_t olen = 0; np_ctx_audit_t audit;
+    CHECK(np_ctx_build(frags, 2, &b, NULL, &out, &olen, &audit));
+    CHECK(out && olen > 0);
+    CHECK(audit.fragments_included == 2);
+    CHECK(audit.fragments_truncated == 2);
+    CHECK(audit.bytes_dropped > 0);
+    CHECK(audit.total_chars < frags[0].len + frags[1].len);
+    CHECK(strstr(out, "aaaaaaaaaa") != NULL);
+    CHECK(strstr(out, "dddddddddd") == NULL);   /* cut at a line boundary */
+    CHECK(strstr(audit.audit, "TRUNCATED") != NULL);
+    np_ctx_free_text(out);
+
+    /* UTF-8 continuation bytes must never be split by a hard char cap.
+     * Use explicit bytes so the assertion does not depend on the compiler's
+     * source-codepage handling of CJK literals. */
+    char u[] = "\xE4\xB8\xAD\xE6\x96\x87\xE4\xB8\xAD\xE6\x96\x87"
+               "\xE4\xB8\xAD\xE6\x96\x87\xE4\xB8\xAD\xE6\x96\x87";
+    np_ctx_fragment_t uf; memset(&uf, 0, sizeof uf);
+    uf.track = NP_TRACK_TEXT; strcpy(uf.source, "utf8.txt");
+    uf.text = u; uf.len = strlen(u);
+    b.max_chars = 7;   /* 7 bytes = 2 full CJK chars (6) + 1 dangling byte */
+    CHECK(np_ctx_build(&uf, 1, &b, NULL, &out, &olen, &audit));
+    CHECK(audit.total_chars == 6);
+    CHECK(olen == 7);   /* 6 kept bytes + the pack's newline separator */
+    CHECK(strstr(out, "\xE4\xB8\xAD\xE6\x96\x87") != NULL);
+    np_ctx_free_text(out);
+    return 0;
+}
+
 int main(void) {
     if (test_citations()) return 1;
     if (test_context()) return 1;
+    if (test_budget_overflow()) return 1;
     printf("test_s0_context: ALL PASSED\n");
     return 0;
 }

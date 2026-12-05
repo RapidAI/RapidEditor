@@ -46,6 +46,7 @@ typedef struct {
 
 typedef struct {
     char    tool[80];       /* tool descriptor id that produced output    */
+    char    model[128];     /* model id that produced the output          */
     char    source[160];    /* origin: local / provider / mirror path     */
     char    sha256[65];     /* hash of the output artifact (may be empty) */
     uint64_t revision;      /* document revision this job was based on    */

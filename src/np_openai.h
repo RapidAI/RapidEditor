@@ -30,6 +30,61 @@ typedef struct {
     int   max_tokens;                   /* 0 = provider default (omitted) */
 } np_llm_provider;
 
+/* ---- Tool calling (OpenAI-compatible /v1/chat/completions) ------------ */
+
+#define NP_LLM_TOOL_NAME_CAP     64
+#define NP_LLM_TOOL_DESC_CAP     256
+#define NP_LLM_TOOL_SCHEMA_CAP   2048
+#define NP_LLM_TOOL_CALL_ID_CAP  80
+#define NP_LLM_TOOL_ARGS_CAP     4096
+#define NP_LLM_MSG_CONTENT_CAP   16384
+#define NP_LLM_MSG_MAX_CALLS     16
+
+/* Function descriptor sent in the request's `tools` array.
+ * parameters_json is already a JSON Schema object and is embedded verbatim. */
+typedef struct {
+    char name[NP_LLM_TOOL_NAME_CAP];
+    char description[NP_LLM_TOOL_DESC_CAP];
+    char parameters_json[NP_LLM_TOOL_SCHEMA_CAP];
+} np_llm_tool_t;
+
+/* One model-issued tool call parsed from choices[0].message.tool_calls. */
+typedef struct {
+    char id[NP_LLM_TOOL_CALL_ID_CAP];
+    char name[NP_LLM_TOOL_NAME_CAP];
+    char arguments[NP_LLM_TOOL_ARGS_CAP];   /* unescaped JSON text */
+} np_llm_tool_call_t;
+
+/* One conversation message. role is "user", "assistant" or "tool".
+ * Assistant messages may carry tool_calls; tool messages must carry the
+ * matching tool_call_id so the provider can pair the result. */
+typedef struct {
+    char role[16];
+    char content[NP_LLM_MSG_CONTENT_CAP];
+    char tool_call_id[NP_LLM_TOOL_CALL_ID_CAP];
+    np_llm_tool_call_t calls[NP_LLM_MSG_MAX_CALLS];
+    size_t ncalls;
+} np_llm_message_t;
+
+/* Single-turn convenience: sends one user message with `tools` attached.
+ * On entry *out_ncalls is the capacity of out_calls; on exit it is the
+ * number of parsed calls (0 when the model answered with plain text). */
+bool np_openai_chat_tools(const char *base_url, const char *api_key,
+                          const char *model, const char *prompt,
+                          const np_llm_tool_t *tools, size_t ntools,
+                          np_llm_tool_call_t *out_calls, size_t *out_ncalls,
+                          char *out_text, size_t out_cap,
+                          char *err, size_t err_cap);
+
+/* Multi-turn variant used by the agent loop for role:"tool" results. */
+bool np_openai_chat_tools_ex(const char *base_url, const char *api_key,
+                             const char *model,
+                             const np_llm_message_t *msgs, size_t nmsgs,
+                             const np_llm_tool_t *tools, size_t ntools,
+                             np_llm_tool_call_t *out_calls, size_t *out_ncalls,
+                             char *out_text, size_t out_cap,
+                             char *err, size_t err_cap);
+
 /* Optional sampling parameters applied to the next chat / stream calls made
  * by THIS thread's workers. Zero values omit the JSON fields entirely. */
 void np_openai_set_params(float temperature, int max_tokens);
@@ -56,6 +111,20 @@ bool np_openai_chat_ex(const char *base_url, const char *api_key,
  * appended to as each `content` delta arrives; `on_delta` is invoked with the
  * decoded delta (may be NULL). Returning false from `on_delta` aborts. */
 typedef bool (*np_llm_delta_cb)(const char *delta, size_t len, void *user);
+
+/* Streaming variant that also accumulates tool_calls deltas. OpenAI sends
+ * `arguments` split across many SSE lines; this function concatenates them
+ * by `index` before returning. Plain-text streaming still works via the
+ * existing np_openai_chat_stream(). */
+bool np_openai_chat_stream_tools(const char *base_url, const char *api_key,
+                                 const char *model, const char *prompt,
+                                 char *out, size_t out_cap,
+                                 np_llm_tool_call_t *out_calls,
+                                 size_t *out_ncalls,
+                                 char *err, size_t err_cap,
+                                 volatile bool *cancel,
+                                 np_llm_delta_cb on_delta, void *user);
+
 bool np_openai_chat_stream(const char *base_url, const char *api_key,
                            const char *model, const char *prompt,
                            char *out, size_t out_cap,

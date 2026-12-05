@@ -66,6 +66,7 @@ const char *np_job_kind_name(np_job_kind_t k) {
         case NP_JOB_KIND_SEARCH:       return "search";
         case NP_JOB_KIND_INSTALL:      return "install";
         case NP_JOB_KIND_DECOMPILE:    return "decompile";
+        case NP_JOB_KIND_GENERATE:     return "generate";
         default:                       return "unknown";
     }
 }

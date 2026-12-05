@@ -225,6 +225,7 @@ void np_updater_open_folder(void) {}  /* Android installs from app storage */
 #elif !defined(__ANDROID__) /* ---------------- desktop update ------------ */
 
 #include "np_net.h"
+#include "np_integrity.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -238,6 +239,7 @@ void np_updater_open_folder(void) {}  /* Android installs from app storage */
 #include <windows.h>
 #include <shellapi.h>
 #include <process.h>
+#pragma comment(lib, "shell32.lib")
 #include <direct.h>
 #define UPD_MKDIR(p) _mkdir(p)
 #define UPD_THREAD_FN static unsigned __stdcall
@@ -258,6 +260,7 @@ static struct {
     char name[256];
     char url[1024];
     char dest[1024];
+    char sha256[65];       /* expected asset digest from the release asset */
     char check_err[512];
     char dl_err[512];
 } pc;
@@ -324,9 +327,11 @@ static void pc_json_str(const char *json, const char *key, char *out, size_t cap
 
 /* Walk the assets array and pick the best installer for this platform. */
 static bool pc_pick_asset(const char *json, char *name_out, size_t name_cap,
-                          char *url_out, size_t url_cap) {
+                          char *url_out, size_t url_cap,
+                          char *sha_out, size_t sha_cap) {
     const char *assets = strstr(json, "\"assets\":[");
     if (!assets) return false;
+    sha_out[0] = 0;
     const char *key = "\"browser_download_url\":\"";
     const char *p = assets;
     int best = 0;
@@ -348,6 +353,22 @@ static bool pc_pick_asset(const char *json, char *name_out, size_t name_cap,
             if (ul >= url_cap) ul = url_cap - 1;
             memcpy(name_out, p, nl); name_out[nl] = '\0';
             memcpy(url_out, u, ul);  url_out[ul] = '\0';
+
+            /* GitHub exposes asset integrity as "digest":"sha256:<hex>".
+             * Missing / malformed digest is fail-closed at download time. */
+            sha_out[0] = 0;
+            const char *dn = strstr(ue, "\"digest\":\"sha256:");
+            const char *next_name = strstr(ue + 1, "\"name\":\"");
+            if (dn && (!next_name || dn < next_name)) {
+                dn += strlen("\"digest\":\"sha256:");
+                bool hex = true;
+                for (size_t i = 0; i < 64; ++i)
+                    if (!isxdigit((unsigned char)dn[i])) { hex = false; break; }
+                if (hex && sha_cap >= 65) {
+                    memcpy(sha_out, dn, 64);
+                    sha_out[64] = 0;
+                }
+            }
         }
         p = ue + 1;
     }
@@ -399,8 +420,9 @@ UPD_THREAD_FN pc_check_worker(void *arg) {
         UPD_THREAD_RET;
     }
     pc_json_str(json, "tag_name", pc.tag, sizeof pc.tag);
-    char name[256] = "", url[1024] = "";
-    bool found = pc_pick_asset(json, name, sizeof name, url, sizeof url);
+    char name[256] = "", url[1024] = "", digest[65] = "";
+    bool found = pc_pick_asset(json, name, sizeof name, url, sizeof url,
+                               digest, sizeof digest);
     free(json);
     if (!pc.tag[0] || !found) {
         snprintf(pc.check_err, sizeof pc.check_err,
@@ -412,9 +434,27 @@ UPD_THREAD_FN pc_check_worker(void *arg) {
     }
     snprintf(pc.name, sizeof pc.name, "%s", name);
     snprintf(pc.url, sizeof pc.url, "%s", url);
+    snprintf(pc.sha256, sizeof pc.sha256, "%s", digest);
     pc_set_dest();
     pc.check_state = NP_UPD_OK;
     UPD_THREAD_RET;
+}
+
+static bool pc_file_sha256(const char *path, char out_hex[65]) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    np_sha256_stream_t ctx;
+    unsigned char buf[8192], digest[32];
+    np_sha256_begin(&ctx);
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0)
+        np_sha256_stream_update(&ctx, buf, n);
+    bool ok = !ferror(f);
+    fclose(f);
+    if (!ok) return false;
+    np_sha256_stream_final(&ctx, digest);
+    np_sha256_hex(digest, out_hex);
+    return true;
 }
 
 UPD_THREAD_FN pc_dl_worker(void *arg) {
@@ -426,11 +466,27 @@ UPD_THREAD_FN pc_dl_worker(void *arg) {
     o.err = pc.dl_err;
     o.err_cap = sizeof pc.dl_err;
     bool ok = np_net_download(pc.url, pc.dest, &o);
+    if (!ok && !pc.dl_err[0])
+        snprintf(pc.dl_err, sizeof pc.dl_err, "下载失败（网络中断或传输错误）");
     if (ok) {
         struct stat st;
         if (stat(pc.dest, &st) != 0 || st.st_size == 0) {
             ok = false;
             snprintf(pc.dl_err, sizeof pc.dl_err, "下载文件为空");
+        } else if (!pc.sha256[0]) {
+            /* No digest in the release asset: never install unverified code. */
+            ok = false;
+            snprintf(pc.dl_err, sizeof pc.dl_err, "Release 缺少 SHA-256 校验和，拒绝安装");
+        } else {
+            char actual[65] = "";
+            if (!pc_file_sha256(pc.dest, actual)) {
+                ok = false;
+                snprintf(pc.dl_err, sizeof pc.dl_err, "无法计算下载文件校验和");
+            } else if (strcmp(actual, pc.sha256) != 0) {
+                ok = false;
+                snprintf(pc.dl_err, sizeof pc.dl_err, "校验和不匹配，拒绝安装");
+                remove(pc.dest);    /* do not leave a tampered installer behind */
+            }
         }
     }
     pc.progress = ok ? 100 : 0;
@@ -473,7 +529,7 @@ void np_updater_start_check(void) {
     pc.check_state = NP_UPD_RUNNING;
     pc.dl_state = NP_UPD_DL_IDLE;
     pc.progress = 0;
-    pc.tag[0] = pc.name[0] = pc.url[0] = pc.dest[0] = 0;
+    pc.tag[0] = pc.name[0] = pc.url[0] = pc.dest[0] = pc.sha256[0] = 0;
     pc.check_err[0] = pc.dl_err[0] = 0;
     pc_spawn_check();
 }

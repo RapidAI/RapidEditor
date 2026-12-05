@@ -1,5 +1,6 @@
 #include "np_openai.h"
 #include "np_net.h"
+#include "np_json.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -8,89 +9,25 @@
 
 bool np_openai_json_get_string(const char *json, const char *key,
                                char *out, size_t cap) {
-    if (!json || !key || !out || cap == 0) return false;
+    if (!out || cap == 0) return false;
     out[0] = 0;
-    char needle[128];
-    snprintf(needle, sizeof needle, "\"%s\"", key);
-    const char *p = strstr(json, needle);
-    if (!p) return false;
-    p += strlen(needle);
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p != ':') return false;
-    p++;
-    while (*p && isspace((unsigned char)*p)) p++;
-    if (*p != '"') return false;
-    p++;
-    const char *start = p;
-    for (; *p; p++) {
-        if (*p == '\\') { if (p[1]) p++; continue; }
-        if (*p == '"') break;
-    }
-    if (*p != '"') return false;
-    /* Reuse the maclaw unescaper through its public JSON helper semantics:
-     * do a local minimal unescape (\" \\ \/ \n \r \t \uXXXX). */
-    size_t o = 0;
-    for (const char *s = start; s < p && o + 1 < cap; s++) {
-        if (*s != '\\' || s + 1 >= p) { out[o++] = *s; continue; }
-        s++;
-        switch (*s) {
-            case '"': out[o++] = '"'; break;
-            case '\\': out[o++] = '\\'; break;
-            case '/': out[o++] = '/'; break;
-            case 'n': out[o++] = '\n'; break;
-            case 'r': out[o++] = '\r'; break;
-            case 't': out[o++] = '\t'; break;
-            case 'u': {
-                if (s + 4 >= p) break;
-                unsigned cp = 0;
-                for (int k = 1; k <= 4 && s + k < p; k++) {
-                    char c = s[k];
-                    cp <<= 4;
-                    if (c >= '0' && c <= '9') cp |= (unsigned)(c - '0');
-                    else if (c >= 'a' && c <= 'f') cp |= (unsigned)(c - 'a' + 10);
-                    else if (c >= 'A' && c <= 'F') cp |= (unsigned)(c - 'A' + 10);
-                }
-                s += 4;
-                /* A surrogate pair (\uD83D\uDE00) is one code point, not two
-                 * 3-byte sequences. Combining it here avoids invalid UTF-8
-                 * when a provider serializes content with ensure_ascii. */
-                if (cp >= 0xD800 && cp <= 0xDBFF &&
-                    s + 6 < p && s[1] == '\\' && s[2] == 'u') {
-                    unsigned lo = 0;
-                    for (int k = 3; k <= 6 && s + k < p; k++) {
-                        char c = s[k];
-                        lo <<= 4;
-                        if (c >= '0' && c <= '9') lo |= (unsigned)(c - '0');
-                        else if (c >= 'a' && c <= 'f') lo |= (unsigned)(c - 'a' + 10);
-                        else if (c >= 'A' && c <= 'F') lo |= (unsigned)(c - 'A' + 10);
-                    }
-                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        s += 6;                 /* consume the low surrogate */
-                    }
-                }
-                if (cp < 0x80) {
-                    out[o++] = (char)cp;
-                } else if (cp < 0x800) {
-                    out[o++] = (char)(0xC0 | (cp >> 6));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | (cp & 0x3F));
-                } else if (cp < 0x10000) {
-                    out[o++] = (char)(0xE0 | (cp >> 12));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | (cp & 0x3F));
-                } else {
-                    out[o++] = (char)(0xF0 | (cp >> 18));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | ((cp >> 12) & 0x3F));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                    if (o + 1 < cap) out[o++] = (char)(0x80 | (cp & 0x3F));
-                }
-                break;
-            }
-            default: out[o++] = *s; break;
-        }
-    }
-    out[o] = 0;
-    return true;
+    if (!json || !key) return false;
+
+    np_json_t *doc = np_json_parse(json, strlen(json), NULL, 0);
+    if (!doc) return false;
+
+    const np_json_t *v = np_json_get(doc, key);
+    if (!v) { np_json_free(doc); return false; }
+
+    const char *text = np_json_str(v);
+    if (!text) { np_json_free(doc); return false; }
+
+    size_t n = strlen(text);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, text, n);
+    out[n] = 0;
+    np_json_free(doc);
+    return n > 0;
 }
 
 static void json_escape(const char *s, char *out, size_t cap) {
@@ -212,7 +149,26 @@ bool np_openai_chat_ex(const char *base_url, const char *api_key,
             snprintf(err, err_cap, "LLM 服务请求失败（HTTP %d）", status);
         return false;
     }
-    bool ok = np_openai_json_get_string(resp, "content", out, out_cap) && out[0];
+    /* Walk choices[0].message.content structurally. The old strstr-based
+     * extractor took the first "content" anywhere in the response, which
+     * picked up text inside the answer when the model discussed JSON. */
+    bool ok = false;
+    np_json_t *doc = np_json_parse(resp, strlen(resp), NULL, 0);
+    if (doc) {
+        const np_json_t *choices = np_json_get(doc, "choices");
+        const np_json_t *first = np_json_at(choices, 0);
+        const np_json_t *msg = np_json_get(first, "message");
+        const np_json_t *content = np_json_get(msg, "content");
+        const char *text = np_json_str(content);
+        if (text) {
+            size_t n = strlen(text);
+            if (n >= out_cap) n = out_cap - 1;
+            memcpy(out, text, n);
+            out[n] = 0;
+            ok = out[0] != 0;
+        }
+        np_json_free(doc);
+    }
     if (!ok && err && err_cap)
         snprintf(err, err_cap, "LLM 服务未返回文本内容（HTTP %d）", status);
     free(resp);
@@ -239,6 +195,12 @@ typedef struct np_sse_state {
     np_llm_delta_cb on_delta;
     void *user;
     bool done, truncated;
+    /* tool_calls deltas are fragmented across SSE lines; bucket by index */
+    np_llm_tool_call_t *calls;      /* borrowed from the caller */
+    size_t calls_cap;
+    size_t ncalls;
+    bool   call_slot[NP_LLM_MSG_MAX_CALLS];
+    bool   calls_truncated;
 } np_sse_state;
 
 static bool np_sse_append(np_sse_state *s, const char *text) {
@@ -268,8 +230,63 @@ static bool np_sse_line(np_sse_state *s, const char *line) {
     if (!strcmp(p, "[DONE]")) { s->done = true; return true; }
     if (*p != '{') return true;
     char delta[16384];
-    if (!np_openai_json_get_string(p, "content", delta, sizeof delta) || !delta[0])
-        return true;
+    delta[0] = 0;
+    np_json_t *doc = np_json_parse(p, strlen(p), NULL, 0);
+    if (!doc) return true;              /* keepalive / non-JSON line */
+
+    const np_json_t *choices = np_json_get(doc, "choices");
+    const np_json_t *first = np_json_at(choices, 0);
+    const np_json_t *d = np_json_get(first, "delta");
+
+    const char *text = np_json_str(np_json_get(d, "content"));
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof delta) n = sizeof delta - 1;
+        memcpy(delta, text, n);
+        delta[n] = 0;
+    }
+
+    /* Accumulate tool_calls by `index`. OpenAI streams a fragment of
+     * `function.arguments` per line; concatenating them here is what makes
+     * streaming tool calls usable at all. */
+    const np_json_t *tcs = np_json_get(d, "tool_calls");
+    size_t ntc = np_json_type(tcs) == NP_JSON_ARRAY ? np_json_len(tcs) : 0;
+    for (size_t i = 0; i < ntc && s->calls && s->calls_cap; i++) {
+        const np_json_t *tc = np_json_at(tcs, i);
+        const np_json_t *idxv = np_json_get(tc, "index");
+        const char *idxs = np_json_str(idxv);
+        size_t slot = idxs && idxs[0] ? (size_t)atoi(idxs) : i;
+        if (slot >= s->calls_cap || slot >= NP_LLM_MSG_MAX_CALLS) {
+            s->calls_truncated = true;
+            continue;
+        }
+        if (!s->call_slot[slot]) {
+            s->call_slot[slot] = true;
+            s->ncalls++;
+            s->calls[slot].id[0] = 0;
+            s->calls[slot].name[0] = 0;
+            s->calls[slot].arguments[0] = 0;
+        }
+        const np_json_t *fn = np_json_get(tc, "function");
+        const char *id = np_json_str(np_json_get(tc, "id"));
+        const char *name = np_json_str(np_json_get(fn, "name"));
+        const char *args = np_json_str(np_json_get(fn, "arguments"));
+        if (id && id[0]) snprintf(s->calls[slot].id, sizeof s->calls[0].id, "%s", id);
+        if (name && name[0]) snprintf(s->calls[slot].name, sizeof s->calls[0].name, "%s", name);
+        if (args && args[0]) {
+            size_t have = strlen(s->calls[slot].arguments);
+            size_t add = strlen(args);
+            size_t cap = sizeof s->calls[0].arguments;
+            if (have + add >= cap) {
+                s->calls_truncated = true;
+                add = cap - have - 1;
+            }
+            memcpy(s->calls[slot].arguments + have, args, add);
+            s->calls[slot].arguments[have + add] = 0;
+        }
+    }
+    np_json_free(doc);
+    if (!delta[0]) return true;
     return np_sse_append(s, delta);
 }
 
@@ -298,9 +315,12 @@ static bool np_sse_chunk_cb(const char *chunk, size_t len, void *user) {
 static bool chat_stream_impl(const char *base_url, const char *endpoint,
                              const char *api_key, const char *model,
                              const char *prompt, char *out, size_t out_cap,
+                             np_llm_tool_call_t *out_calls, size_t *out_ncalls,
                              char *err, size_t err_cap, volatile bool *cancel,
                              np_llm_delta_cb on_delta, void *user) {
     if (out && out_cap) out[0] = 0;
+    size_t call_cap = out_ncalls ? *out_ncalls : 0;
+    if (out_ncalls) *out_ncalls = 0;
     if (err && err_cap) err[0] = 0;
     if (!base_url || !model || !prompt || !out || !out_cap) {
         if (err && err_cap) snprintf(err, err_cap, "参数缺失");
@@ -354,6 +374,8 @@ static bool chat_stream_impl(const char *base_url, const char *endpoint,
     memset(&st, 0, sizeof st);
     st.out = out; st.cap = out_cap;
     st.cancel = cancel; st.on_delta = on_delta; st.user = user;
+    st.calls = out_calls;
+    st.calls_cap = out_calls ? call_cap : 0;
 
     int status = 0;
     bool ok = np_net_post_json_stream(url,
@@ -368,13 +390,25 @@ static bool chat_stream_impl(const char *base_url, const char *endpoint,
         if (cancel && *cancel) snprintf(err, err_cap, "已停止");
         else snprintf(err, err_cap, "LLM 服务请求失败（HTTP %d）", status);
     }
-    if (!out[0] && ok && err && err_cap && !err[0])
+    /* Copy accumulated tool calls out in index order. */
+    if (out_ncalls) {
+        size_t written = 0;
+        size_t cap = out_calls ? call_cap : 0;
+        for (size_t i = 0; i < st.calls_cap && i < NP_LLM_MSG_MAX_CALLS && written < cap; i++) {
+            if (!st.call_slot[i]) continue;
+            out_calls[written++] = st.calls[i];
+        }
+        *out_ncalls = written;
+    }
+    if (st.calls_truncated && err && err_cap && !err[0])
+        snprintf(err, err_cap, "工具调用片段超限，已截断");
+    if (!out[0] && !(out_ncalls && *out_ncalls) && ok && err && err_cap && !err[0])
         snprintf(err, err_cap, "LLM 服务未返回文本内容（HTTP %d）", status);
     /* A truncated stream still carries valid text: report it as a partial
      * success so the UI offers the received content for review, with the
      * truncation reason already written into err. A genuine cancel returns
      * ok == false from the HTTP layer and is still reported as a failure. */
-    return ok && out[0];
+    return ok && (out[0] || (out_ncalls && *out_ncalls));
 }
 
 bool np_openai_chat_stream(const char *base_url, const char *api_key,
@@ -384,8 +418,8 @@ bool np_openai_chat_stream(const char *base_url, const char *api_key,
                            volatile bool *cancel,
                            np_llm_delta_cb on_delta, void *user) {
     return chat_stream_impl(base_url, "/v1/chat/completions", api_key, model,
-                            prompt, out, out_cap, err, err_cap, cancel,
-                            on_delta, user);
+                            prompt, out, out_cap, NULL, NULL,
+                            err, err_cap, cancel, on_delta, user);
 }
 
 bool np_openai_chat_stream_url(const char *base_url, const char *endpoint,
@@ -394,7 +428,25 @@ bool np_openai_chat_stream_url(const char *base_url, const char *endpoint,
                                char *err, size_t err_cap, volatile bool *cancel,
                                np_llm_delta_cb on_delta, void *user) {
     return chat_stream_impl(base_url, endpoint, api_key, model, prompt,
-                            out, out_cap, err, err_cap, cancel, on_delta, user);
+                            out, out_cap, NULL, NULL,
+                            err, err_cap, cancel, on_delta, user);
+}
+
+bool np_openai_chat_stream_tools(const char *base_url, const char *api_key,
+                                 const char *model, const char *prompt,
+                                 char *out, size_t out_cap,
+                                 np_llm_tool_call_t *out_calls,
+                                 size_t *out_ncalls,
+                                 char *err, size_t err_cap,
+                                 volatile bool *cancel,
+                                 np_llm_delta_cb on_delta, void *user) {
+    if (out_ncalls && *out_ncalls && !out_calls) {
+        if (err && err_cap) snprintf(err, err_cap, "参数缺失");
+        return false;
+    }
+    return chat_stream_impl(base_url, "/v1/chat/completions", api_key, model,
+                            prompt, out, out_cap, out_calls, out_ncalls,
+                            err, err_cap, cancel, on_delta, user);
 }
 
 int np_openai_list_models(const char *base_url, const char *api_key,
@@ -426,30 +478,301 @@ int np_openai_list_models(const char *base_url, const char *api_key,
             snprintf(err, err_cap, "获取模型列表失败（HTTP %d）", status);
         return -1;
     }
-    /* Collect "id":"..." occurrences inside the "data" array only. Some
-     * gateways add a top-level "id" (request id) or metadata ids; scanning
-     * the whole response would offer fake model choices. */
+    /* Only models inside the "data" array count. Some gateways add a
+     * top-level "id" (request id) or metadata ids; scanning the raw text
+     * would offer fake model choices. */
     int count = 0;
     size_t o = 0;
-    const char *p = strstr(resp, "\"data\"");
-    if (!p) p = resp;
-    while ((p = strstr(p, "\"id\"")) != NULL) {
-        char id[128];
-        if (!np_openai_json_get_string(p, "id", id, sizeof id) || !id[0]) {
-            p += 4;
-            continue;
+    np_json_t *doc = np_json_parse(resp, strlen(resp), NULL, 0);
+    if (doc) {
+        const np_json_t *data = np_json_get(doc, "data");
+        size_t n = np_json_len(data);
+        for (size_t i = 0; i < n; i++) {
+            const np_json_t *item = np_json_at(data, i);
+            const char *id = np_json_str(np_json_get(item, "id"));
+            if (!id || !id[0]) continue;
+            size_t idlen = strlen(id);
+            if (o + idlen + 2 >= cap) break;
+            if (count > 0) out_csv[o++] = ',';
+            memcpy(out_csv + o, id, idlen);
+            o += idlen;
+            out_csv[o] = 0;
+            count++;
         }
-        size_t idlen = strlen(id);
-        if (o + idlen + 2 >= cap) break;
-        if (count > 0) out_csv[o++] = ',';
-        memcpy(out_csv + o, id, idlen);
-        o += idlen;
-        out_csv[o] = 0;
-        count++;
-        p += 4;
+        np_json_free(doc);
     }
     free(resp);
     if (count == 0 && err && err_cap)
         snprintf(err, err_cap, "服务未返回模型列表（HTTP %d）", status);
     return count == 0 ? -1 : count;
+}
+
+/* ---- Tool calling ------------------------------------------------------ */
+
+typedef struct {
+    char  *s;
+    size_t len, cap;
+    bool   ok;
+} np_tools_buf;
+
+static void tb_ensure(np_tools_buf *b, size_t extra) {
+    if (!b->ok) return;
+    if (b->len + extra + 1 <= b->cap) return;
+    size_t next = b->cap ? b->cap : 4096;
+    while (next < b->len + extra + 1) {
+        if (next > (size_t)1 << 28) { b->ok = false; return; }
+        next *= 2;
+    }
+    char *p = (char *)realloc(b->s, next);
+    if (!p) { b->ok = false; return; }
+    b->s = p;
+    b->cap = next;
+}
+
+static void tb_raw(np_tools_buf *b, const char *s) {
+    size_t n = strlen(s);
+    tb_ensure(b, n);
+    if (!b->ok) return;
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = 0;
+}
+
+/* Append a JSON string literal, escaping control characters and quotes. */
+static void tb_str(np_tools_buf *b, const char *s) {
+    if (!s) s = "";
+    tb_ensure(b, 2);
+    if (!b->ok) return;
+    b->s[b->len++] = '"';
+    b->s[b->len] = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char esc[8];
+        switch (*p) {
+            case '"':  tb_raw(b, "\\\""); break;
+            case '\\': tb_raw(b, "\\\\"); break;
+            case '\n': tb_raw(b, "\\n"); break;
+            case '\r': tb_raw(b, "\\r"); break;
+            case '\t': tb_raw(b, "\\t"); break;
+            default:
+                if (*p < 0x20) {
+                    snprintf(esc, sizeof esc, "\\u%04x", (unsigned)*p);
+                    tb_raw(b, esc);
+                } else {
+                    tb_ensure(b, 1);
+                    if (!b->ok) return;
+                    b->s[b->len++] = (char)*p;
+                    b->s[b->len] = 0;
+                }
+                break;
+        }
+    }
+    tb_ensure(b, 1);
+    if (!b->ok) return;
+    b->s[b->len++] = '"';
+    b->s[b->len] = 0;
+}
+
+static bool tools_build_body(const char *model,
+                             const np_llm_message_t *msgs, size_t nmsgs,
+                             const np_llm_tool_t *tools, size_t ntools,
+                             char **out_body, char *err, size_t err_cap) {
+    np_tools_buf b;
+    memset(&b, 0, sizeof b);
+    b.ok = true;
+    tb_raw(&b, "{\"model\":");
+    tb_str(&b, model);
+    tb_raw(&b, ",\"stream\":false,");
+    /* Sampling params appended directly to keep the dynamic buffer
+     * authoritative (write_params_ex targets a caller-owned fixed buffer). */
+    if (g_temperature > 0.f) {
+        char tmp[64];
+        snprintf(tmp, sizeof tmp, "\"temperature\":%.2f,", (double)g_temperature);
+        tb_raw(&b, tmp);
+    }
+    if (g_max_tokens > 0) {
+        char tmp[64];
+        snprintf(tmp, sizeof tmp, "\"max_tokens\":%d,", g_max_tokens);
+        tb_raw(&b, tmp);
+    }
+
+    tb_raw(&b, "\"messages\":[");
+    for (size_t i = 0; i < nmsgs; i++) {
+        const np_llm_message_t *m = &msgs[i];
+        if (i) tb_raw(&b, ",");
+        tb_raw(&b, "{\"role\":");
+        tb_str(&b, m->role);
+        if (!strcmp(m->role, "tool")) {
+            tb_raw(&b, ",\"tool_call_id\":");
+            tb_str(&b, m->tool_call_id);
+            tb_raw(&b, ",\"content\":");
+            tb_str(&b, m->content);
+        } else if (m->ncalls) {
+            /* Assistant message that requested tools: content must be null. */
+            tb_raw(&b, ",\"content\":null,\"tool_calls\":[");
+            for (size_t k = 0; k < m->ncalls && k < NP_LLM_MSG_MAX_CALLS; k++) {
+                if (k) tb_raw(&b, ",");
+                const np_llm_tool_call_t *c = &m->calls[k];
+                tb_raw(&b, "{\"id\":");
+                tb_str(&b, c->id);
+                tb_raw(&b, ",\"type\":\"function\",\"function\":{\"name\":");
+                tb_str(&b, c->name);
+                tb_raw(&b, ",\"arguments\":");
+                tb_str(&b, c->arguments);
+                tb_raw(&b, "}}");
+            }
+            tb_raw(&b, "]");
+        } else {
+            tb_raw(&b, ",\"content\":");
+            tb_str(&b, m->content);
+        }
+        tb_raw(&b, "}");
+    }
+    tb_raw(&b, "]");
+
+    if (ntools) {
+        tb_raw(&b, ",\"tools\":[");
+        for (size_t i = 0; i < ntools; i++) {
+            if (i) tb_raw(&b, ",");
+            const np_llm_tool_t *t = &tools[i];
+            tb_raw(&b, "{\"type\":\"function\",\"function\":{\"name\":");
+            tb_str(&b, t->name);
+            tb_raw(&b, ",\"description\":");
+            tb_str(&b, t->description);
+            tb_raw(&b, ",\"parameters\":");
+            tb_raw(&b, t->parameters_json[0] ? t->parameters_json : "{}");
+            tb_raw(&b, "}}");
+        }
+        tb_raw(&b, "]");
+    }
+    tb_raw(&b, "}");
+
+    if (!b.ok || !b.s) {
+        free(b.s);
+        if (err && err_cap) snprintf(err, err_cap, "构造工具请求失败");
+        return false;
+    }
+    *out_body = b.s;
+    return true;
+}
+
+static bool tools_parse_response(const char *resp, int status,
+                                 np_llm_tool_call_t *out_calls,
+                                 size_t *out_ncalls,
+                                 char *out_text, size_t out_cap,
+                                 char *err, size_t err_cap) {
+    size_t cap = out_ncalls ? *out_ncalls : 0;
+    if (out_ncalls) *out_ncalls = 0;
+    if (out_text && out_cap) out_text[0] = 0;
+
+    np_json_t *doc = np_json_parse(resp, strlen(resp), NULL, 0);
+    if (!doc) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "LLM 响应不是合法 JSON（HTTP %d）", status);
+        return false;
+    }
+    const np_json_t *choices = np_json_get(doc, "choices");
+    const np_json_t *first = np_json_at(choices, 0);
+    const np_json_t *msg = np_json_get(first, "message");
+    if (!msg) {
+        np_json_free(doc);
+        if (err && err_cap) snprintf(err, err_cap, "LLM 响应无 message（HTTP %d）", status);
+        return false;
+    }
+
+    const char *text = np_json_str(np_json_get(msg, "content"));
+    if (text) {
+        size_t n = strlen(text);
+        if (out_text && out_cap) {
+            if (n >= out_cap) n = out_cap - 1;
+            memcpy(out_text, text, n);
+            out_text[n] = 0;
+        }
+    }
+
+    const np_json_t *calls = np_json_get(msg, "tool_calls");
+    size_t nc = calls && np_json_type(calls) == NP_JSON_ARRAY ? np_json_len(calls) : 0;
+    if (nc > cap) nc = cap;
+    for (size_t i = 0; i < nc; i++) {
+        const np_json_t *c = np_json_at(calls, i);
+        const np_json_t *fn = np_json_get(c, "function");
+        const char *id = np_json_str(np_json_get(c, "id"));
+        const char *name = np_json_str(np_json_get(fn, "name"));
+        const char *args = np_json_str(np_json_get(fn, "arguments"));
+        if (!id || !name || !args) continue;
+        np_llm_tool_call_t *o = &out_calls[i];
+        snprintf(o->id, sizeof o->id, "%s", id);
+        snprintf(o->name, sizeof o->name, "%s", name);
+        snprintf(o->arguments, sizeof o->arguments, "%s", args);
+        (*out_ncalls)++;
+    }
+    bool got_text = text && text[0];
+    bool ok = *out_ncalls > 0 || got_text;
+    np_json_free(doc);
+    if (!ok && err && err_cap)
+        snprintf(err, err_cap, "LLM 未返回文本或工具调用（HTTP %d）", status);
+    return ok;
+}
+
+bool np_openai_chat_tools_ex(const char *base_url, const char *api_key,
+                             const char *model,
+                             const np_llm_message_t *msgs, size_t nmsgs,
+                             const np_llm_tool_t *tools, size_t ntools,
+                             np_llm_tool_call_t *out_calls, size_t *out_ncalls,
+                             char *out_text, size_t out_cap,
+                             char *err, size_t err_cap) {
+    if (err && err_cap) err[0] = 0;
+    if (out_text && out_cap) out_text[0] = 0;
+    if (!base_url || !model || !msgs || !nmsgs ||
+        (ntools && !tools) || (out_ncalls && *out_ncalls && !out_calls)) {
+        if (err && err_cap) snprintf(err, err_cap, "参数缺失");
+        return false;
+    }
+    char base[512];
+    normalize_base(base_url, base, sizeof base);
+    if (!base[0]) {
+        if (err && err_cap) snprintf(err, err_cap, "服务地址无效");
+        return false;
+    }
+    char *body = NULL;
+    if (!tools_build_body(model, msgs, nmsgs, tools, ntools, &body, err, err_cap))
+        return false;
+
+    char url[1200];
+    snprintf(url, sizeof url, "%s/v1/chat/completions", base);
+    np_net_opts opts;
+    memset(&opts, 0, sizeof opts);
+    if (err) { opts.err = err; opts.err_cap = err_cap; }
+    opts.timeout_sec = 120;
+    int status = 0;
+    char *resp = np_net_post_json(url, api_key && api_key[0] ? api_key : NULL,
+                                  body, &opts, &status);
+    free(body);
+    if (!resp) {
+        if (err && err_cap && !err[0])
+            snprintf(err, err_cap, "LLM 工具请求失败（HTTP %d）", status);
+        return false;
+    }
+    bool ok = tools_parse_response(resp, status, out_calls, out_ncalls,
+                                   out_text, out_cap, err, err_cap);
+    free(resp);
+    return ok;
+}
+
+bool np_openai_chat_tools(const char *base_url, const char *api_key,
+                          const char *model, const char *prompt,
+                          const np_llm_tool_t *tools, size_t ntools,
+                          np_llm_tool_call_t *out_calls, size_t *out_ncalls,
+                          char *out_text, size_t out_cap,
+                          char *err, size_t err_cap) {
+    if (!prompt) {
+        if (err && err_cap) snprintf(err, err_cap, "参数缺失");
+        return false;
+    }
+    np_llm_message_t msg;
+    memset(&msg, 0, sizeof msg);
+    snprintf(msg.role, sizeof msg.role, "user");
+    snprintf(msg.content, sizeof msg.content, "%s", prompt);
+    return np_openai_chat_tools_ex(base_url, api_key, model, &msg, 1,
+                                   tools, ntools, out_calls, out_ncalls,
+                                   out_text, out_cap, err, err_cap);
 }

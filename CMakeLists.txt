@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 
 set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_updater.c src/np_latex_templates.c src/np_zip.c
-               src/np_net.c src/np_tinytex.c src/np_templates_online.c
+               src/np_net.c src/np_json.c src/np_aiignore.c src/np_agent_loop.c src/np_tinytex.c src/np_templates_online.c
                src/np_synctex.c src/np_bt.c src/np_bt_templates.c src/np_btgen.c src/np_texthex.c
                src/np_dc6.c src/np_dc7.c src/np_r7ext.c src/np_aitool.c
                # B4 诊断→修复闭环（多来源诊断聚合 + 修复候选，模型无 CUI，只读）
@@ -113,10 +113,10 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_latex_table.c src/np_latex_tidy.c src/np_font_scan.c
                src/np_ai.c src/np_qr.c src/np_maclaw.c src/np_openai.c
                src/np_latex_html.c
-               # S0 AI-native底座：三轨任务/补丁/上下文 + 二进制守卫 + AI能力层 + 工具链 + 索引
+               # S0 AI-native底座：三轨任务/补丁/上下文 + 二进制守卫 + AI能力层 + 工具链
                src/np_job.c src/np_patch.c src/np_bytepatch.c src/np_hexundo.c src/np_integrity.c
                src/np_filesafety.c src/np_capability.c src/np_toolchain.c
-               src/np_context.c src/np_citation.c src/np_index.c
+               src/np_context.c src/np_citation.c
                # S1 工作流：探测路由 + 工具链自动供给 + Skill/MCP 管理 + 原生文本工具
                src/np_probe.c src/np_sandbox.c src/np_toolinstall.c src/np_toolinstall_zip.c
                src/np_skillmgr.c src/np_texttools.c
@@ -126,18 +126,15 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                # M3 B1 Composer → Job → PatchSet（模型无 CUI，UI 独立文件）
                src/np_composer.c src/np_composer_ui.c
                # F2 OOXML(OPC) 容器解析与结构树（模型无 CUI，UI 独立文件）
-               src/np_ooxml.c src/np_ooxml_ui.c src/np_ooxml_write.c
+               src/np_ooxml.c src/np_ooxml_ui.c
                # H3/H4 字节解释 + 结构化字节搜索（模型无 CUI）
-               src/np_byteintel.c src/np_disasm.c src/np_deq.c src/np_fmtdiff.c
+               src/np_byteintel.c src/np_disasm.c src/np_deq.c
                src/np_featcard.c
                src/np_sqlquery.c
                src/np_cfg.c
                src/np_revasst.c
                src/np_patchimpact.c
                src/np_binsummary.c
-               src/np_bintools.c
-               src/np_extlife.c
-               src/np_gapdetect.c
                # DC1 本地反编译后端桥接（内置启发式 + 注入外部后端，只读）
                src/np_decomp.c
                # DC2 AI 函数级高级源码生成（内置签名模板 + 注入 AI 后端，只读）
@@ -156,6 +153,10 @@ set(RE_SOURCES src/rapideditor.c src/np_preview.c src/np_font_bundle.c
                src/np_searchprofile.c src/np_searchhit.c
                # X6 MCP 工具服务器：动态发现/健康检查/不可信输出清洗（模型无 CUI，传输注入）
                src/np_mcp.c
+               # 批次 6：MCP 工具 → registry / agent loop 的 fail-closed 接线层
+               src/np_mcp_runtime.c
+               # 批次 7：Skill → registry / agent loop（仅加载 SKILL.md，不执行入口命令）
+               src/np_skill_runtime.c
                # X10 混合知识索引与 Context Pack（自研 BM25 + 注入式向量）
                src/np_kbidx.c)
 

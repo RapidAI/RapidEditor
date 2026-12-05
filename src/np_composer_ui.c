@@ -3,6 +3,11 @@
 #include "np_plancard_ui.h"
 #include "np_job.h"
 #include "np_integrity.h"
+#include "np_aiignore.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +42,54 @@ struct np_composer_ui {
 };
 
 static np_composer_ui_t g_cui;
+static np_aiignore_t *g_cpui_ignore;
+
+#ifdef _WIN32
+static FILE *cpui_fopen_utf8(const char *path, const char *mode, void *user) {
+    (void)user;
+    wchar_t wp[2048], wm[16];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wp, 2048) <= 0) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, mode, -1, wm, 16) <= 0) return NULL;
+    return _wfopen(wp, wm);
+}
+static time_t cpui_mtime_utf8(const char *path, void *user) {
+    (void)user;
+    wchar_t w[2048];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 2048) <= 0) return 0;
+    /* FILETIME as a change token: only equality matters to the loader, and
+     * this avoids the _wstat / struct _stat portability mess on MinGW. */
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(w, GetFileExInfoStandard, &d)) return 0;
+    unsigned long long ft = ((unsigned long long)d.ftLastWriteTime.dwHighDateTime << 32)
+                          | d.ftLastWriteTime.dwLowDateTime;
+    return (time_t)ft;
+}
+#endif
+
+/* .aiignore lives at the workspace root; for an untitled document fall
+ * back to the current directory. */
+static void cpui_refresh_ignore(const char *path) {
+    if (!g_cpui_ignore) {
+        g_cpui_ignore = np_aiignore_create();
+        if (!g_cpui_ignore) return;
+#ifdef _WIN32
+        np_aiignore_set_io(g_cpui_ignore, cpui_fopen_utf8, cpui_mtime_utf8, NULL);
+#endif
+    }
+    char root[NP_AIIGNORE_PATH_CAP];
+    root[0] = 0;
+    if (path && *path) {
+        const char *slash = strrchr(path, '/');
+        const char *bslash = strrchr(path, '\\');
+        const char *last = slash > bslash ? slash : bslash;
+        if (last && last != path) {
+            size_t n = (size_t)(last - path);
+            if (n < sizeof root) { memcpy(root, path, n); root[n] = 0; }
+        }
+    }
+    np_aiignore_load(g_cpui_ignore, root[0] ? root : ".");
+}
+
 
 np_composer_ui_t *np_composer_ui_get(void) { return &g_cui; }
 
@@ -75,6 +128,8 @@ void np_composer_ui_bind(np_composer_ui_t *u, const char *path,
     u->audit_dirty = true;
 
     if (!u->c) u->c = np_composer_create(NULL, NULL);
+    cpui_refresh_ignore(path);
+    np_composer_set_ignore(u->c, g_cpui_ignore);
     np_composer_bind(u->c, path, track, revision, data, len);
 }
 
@@ -99,7 +154,7 @@ np_cpui_action_t np_composer_ui_draw(np_composer_ui_t *u, cui_ctx *ui) {
                .gap = 8, .pad = 10) {
         /* Header -------------------------------------------------------- */
         cui_row(ui, .width = CUI_FILL, .gap = 8, .align = CUI_ALIGN_CENTER) {
-            cui_text(ui, "AI 工作台", .size = 13, .font = CUI_FONT_MEDIUM);
+            cui_text(ui, "AI 工作台（规则式 · 不调用模型）", .size = 13, .font = CUI_FONT_MEDIUM);
             cui_text(ui, "· B1 Composer", .size = 11,
                      .color = CUI_COLOR_TEXT_MUTED);
             cui_spacer(ui);

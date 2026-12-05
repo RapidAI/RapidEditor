@@ -173,6 +173,39 @@ static int test_errors(void) {
     return 0;
 }
 
+/* Regression for the P0 promise: .aiignore must apply on the Composer
+ * path too. Discriminating test: replace c->ig with NULL in
+ * np_composer_audit and this case must fail. */
+static int test_aiignore(void) {
+    printf("== B1: .aiignore 在 Composer 路径生效 ==\n");
+    np_composer_t *c = np_composer_create(NULL, NULL);
+    np_aiignore_t *ig = np_aiignore_create();
+    CHECK(c != NULL && ig != NULL);
+    if (!c || !ig) return 1;
+
+    CHECK(np_aiignore_set_patterns(ig, "secret.txt\n"));
+    np_composer_set_ignore(c, ig);
+
+    const char *src = "alpha\nbeta\n";
+    np_composer_bind(c, "secret.txt", NP_TRACK_TEXT, 1,
+                     (const unsigned char *)src, strlen(src));
+    CHECK(np_composer_add_text(c, 1, 1));
+    CHECK(np_composer_attach_count(c) == 1);
+
+    char audit[1024] = {0};
+    CHECK(np_composer_audit(c, audit, sizeof audit));
+    CHECK(strstr(audit, "[ignored]") != NULL);
+    CHECK(strstr(audit, ".aiignore") != NULL);
+    CHECK(strstr(audit, "secret.txt") != NULL);
+    size_t ctx_len = 0;
+    const char *ctx = np_composer_context(c, &ctx_len);
+    CHECK(ctx != NULL && strstr(ctx, "alpha") == NULL);
+
+    np_composer_destroy(c);
+    np_aiignore_destroy(ig);
+    return 0;
+}
+
 int main(void) {
     printf("== M3 / B1 Composer 单元测试 ==\n");
     int rc = 0;
@@ -180,6 +213,7 @@ int main(void) {
     rc |= test_insert_delete();
     rc |= test_byte_flow();
     rc |= test_errors();
+    rc |= test_aiignore();
     if (failures == 0) printf("M3 COMPOSER TESTS: ALL PASSED\n");
     else printf("M3 COMPOSER TESTS: %d FAILURE(S)\n", failures);
     return (failures || rc) ? 1 : 0;

@@ -29,6 +29,7 @@
 #include <ws2tcpip.h>
 #include <io.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "shell32.lib")
 #elif defined(__ANDROID__)
 #include <SDL.h> /* SDL_OpenURL */
 /* Android (with the SDL2 backend) still uses POSIX sockets for the built-in

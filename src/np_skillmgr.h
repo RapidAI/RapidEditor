@@ -81,6 +81,9 @@ np_skill_status_t np_skill_uninstall(np_skill_store_t *st, const char *name);
 size_t np_skill_list(const np_skill_store_t *st, np_skill_t *out, size_t out_cap);
 size_t np_skill_count(const np_skill_store_t *st);
 const np_skill_t *np_skill_find(const np_skill_store_t *st, const char *name);
+/* Persisted root directory (borrowed). Used by the skill runtime to load
+ * SKILL.md instructions instead of spawning the manifest's entry command. */
+const char *np_skill_store_root(const np_skill_store_t *st);
 
 /* X3：能力缺口搜索请求（记录结构；真实搜索走 np_net + SearchProfile）。 */
 typedef struct {

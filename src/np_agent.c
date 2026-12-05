@@ -406,7 +406,7 @@ int np_ag_build_context(const np_ag_session_t *s, char *out, size_t cap)
     size_t used = 0;
     int i;
     if (!s || !out || cap == 0) return -1;
-    appendf(out, cap, &used, "本地 Agent 会话（会话 %s · 后端 %s · 模型 %s）：\n",
+    appendf(out, cap, &used, "会话记录与写门禁（会话 %s · 后端 %s · 模型 %s）：\n",
             s->id, s->backend, s->model[0] ? s->model : "(未指定)");
     appendf(out, cap, &used, "共 %d 轮 / %d 条消息；写白名单：%s\n",
             s->nturns, s->nmsgs, s->write_allow[0] ? s->write_allow : "(空·全部拒绝)");
@@ -443,7 +443,7 @@ int np_ag_render(const np_ag_session_t *s, char *out, size_t cap)
     size_t used = 0;
     int i;
     if (!s || !out || cap == 0) return -1;
-    appendf(out, cap, &used, "# C2 本地 Agent 会话报告\n\n");
+    appendf(out, cap, &used, "# C2 会话记录与写门禁报告\n\n");
     appendf(out, cap, &used, "## 会话元信息\n\n");
     appendf(out, cap, &used, "- 会话 ID：%s\n", s->id);
     appendf(out, cap, &used, "- 后端 / 模型：%s / %s\n", s->backend,
