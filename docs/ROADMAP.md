@@ -643,3 +643,10 @@ payload-check 的 Job 描述。
 - 从 `np_mcp_runtime_sync` 移除 registry 撤销逻辑，禁用工具与健康降级两条
   路由断言会失败。
 - 禁用 Skill 后不同步 registry，`test_skill_runtime` 的路由与 invoke 断言会失败。
+
+**MCP worker 化的验证边界（如实标注）**：此改动只在 `rapideditor.c` 的 UI
+线程内接线（worker 状态字段非独立模块），129 单测与 E2E 覆盖不到「UI 是否
+真的不阻塞」。已验证的是六步预检全绿（编译 + 回归 + 进程级 E2E）；
+未验证的是**运行期响应性**——需手工配一个高延迟 HTTP MCP 服务器（>15s 超时），
+点「立即发现」后确认界面仍可交互、对话框显示「正在后台发现…」，完成后
+toast 才出现。这一条不能因为测试全绿就当作已验证。
