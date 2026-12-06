@@ -99,7 +99,7 @@
 /* App version for the update check. Keep in sync with versionName in
  * android/app/build.gradle (single source of truth for the Android build
  * is there; this macro drives the GitHub tag comparison). */
-#define NP_APP_VERSION "1.4.0"
+#define NP_APP_VERSION "1.4.1"
 
 #include <ctype.h>
 #include <errno.h>
