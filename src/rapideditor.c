@@ -1049,6 +1049,12 @@ typedef struct notepad {
     np_agent_loop_t *mcp_loop;          /* 批次 6：id → 执行器分发表 */
     np_mcp_runtime_t *mcp_runtime;      /* 批次 6：三者接线层 */
     double mcp_next_health;             /* 下一次周期健康检查时间 */
+    /* MCP 网络迁移到后台 worker（ROADMAP 偏差 3）：worker 只碰 runtime 与
+     * 这里的标量，UI 帧轮询 done 标志。0=空闲 1=成功 2=失败。 */
+    volatile bool mcp_net_busy;         /* worker 正在跑网络 */
+    volatile int  mcp_net_done;         /* worker 完成标志（UI 消费后清零） */
+    volatile size_t mcp_net_tools;      /* worker 写入：发现的工具数 */
+    bool mcp_net_is_health;             /* UI 记录本次是否周期健康检查（免 toast） */
     np_skill_runtime_t *skill_runtime;  /* 批次 7：Skill 接线层（与 MCP 共用 reg/loop） */
     bool dlg_mcp;                       /* 扩展管理器对话框 */
 
@@ -3929,6 +3935,8 @@ static void np_searchprof_dialog(notepad *a, cui_ctx *ui); /* X9: 定义在 np_c
 static void np_x3search_dialog(notepad *a, cui_ctx *ui);   /* X3: 定义在 np_config_path 之后 */
 static void np_docconv_dialog(notepad *a, cui_ctx *ui);    /* 文档转换桥接：定义在 np_config_path 之后 */
 static void np_mcp_dialog(notepad *a, cui_ctx *ui);        /* X6: 定义在 np_config_path 之后 */
+static void np_mcp_net_start(notepad *a, bool is_health);  /* MCP 网络 pass（worker） */
+static void np_mcp_net_poll(notepad *a);                   /* 消费 worker 完成标志 */
 static void np_kb_dialog(notepad *a, cui_ctx *ui);         /* X10: 定义在 np_mcp_dialog 之后 */
 static void np_ti_dialog(notepad *a, cui_ctx *ui);         /* T3/T4: 定义在 np_kb_dialog 之后 */
 static void np_t6_decide_ui(notepad *a, const char *purpose); /* T6: 定义在 np_ti_dialog 之后 */
@@ -8321,11 +8329,55 @@ static np_mcp_runtime_t *np_mcp_runtime_get(notepad *a) {
         }
         np_mcp_runtime_set_transport(a->mcp_runtime, np_mcp_ui_transport,
                                      np_mcp_ui_resolve, a);
-        /* Startup discovery: one immediate pass for already-enabled servers. */
-        np_mcp_runtime_discover_all(a->mcp_runtime);
+        /* Startup discovery is scheduled by np_frame after the boot-time
+         * Skill sync (ROADMAP 偏差 3) — starting it here would race with
+         * np_skill_runtime_get writing the same registry on the UI thread. */
         a->mcp_next_health = (double)time(NULL) + 60.0;
     }
     return a->mcp_runtime;
+}
+
+/* MCP 网络 pass 后台化（ROADMAP 偏差 3）：worker 线程跑 discover_all /
+ * health_all（各自内部含同步的 registry 重建，见 np_mcp_runtime_sync），
+ * UI 帧只轮询 mcp_net_done。worker 不碰 CUI 状态，只写 volatile 标量。
+ * 单飞：busy 期间重复调用是 no-op。 */
+static void np_mcp_net_worker(void *arg) {
+    notepad *a = (notepad *)arg;
+    bool is_health = a->mcp_net_is_health;
+    size_t n = is_health ? np_mcp_runtime_health_all(a->mcp_runtime)
+                         : np_mcp_runtime_discover_all(a->mcp_runtime);
+    a->mcp_net_tools = n;
+    a->mcp_net_done = n > 0 ? 1 : 2;
+    a->mcp_net_busy = false;
+#ifdef _WIN32
+    _endthreadex(0);
+#endif
+}
+
+/* 启动一个 MCP 网络 pass。is_health=true 为周期健康检查（UI 侧不弹 toast）。 */
+static void np_mcp_net_start(notepad *a, bool is_health) {
+    if (!a->mcp_runtime || a->mcp_net_busy) return;
+    a->mcp_net_is_health = is_health;
+    a->mcp_net_done = 0;
+    a->mcp_net_busy = true;
+    NP_BEGIN_THREAD(np_mcp_net_worker, a);
+}
+
+/* UI 帧轮询：消费 worker 完成标志（只在非周期 pass 时弹 toast）。 */
+static void np_mcp_net_poll(notepad *a) {
+    if (!a->mcp_net_done) return;
+    int done = a->mcp_net_done;
+    a->mcp_net_done = 0;
+    if (a->mcp_net_is_health) return;   /* 周期健康检查静默完成 */
+    if (done == 1)
+        np_toast(a, "MCP 工具发现完成",
+                 a->mcp_net_tools ? "已接入能力注册表；写工具需显式授权" :
+                   "没有可用工具：检查服务器状态、域名白名单与鉴权引用",
+                 CUI_TONE_INFO);
+    else
+        np_toast(a, "MCP 发现未完成",
+                 "部分服务器未响应（超时/域名门禁/鉴权），工具按降级处理",
+                 CUI_TONE_WARNING);
 }
 
 /* 批次 7：Skill 与 MCP 共用同一 registry / agent loop，避免两套工具面。 */
@@ -8873,10 +8925,12 @@ static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
                      s->allow_write ? "允许写" : "只读");
             cui_row(ui, .width = CUI_FILL, .gap = 6) {
                 cui_text(ui, line, .size = 12, .width = CUI_FILL);
-                if (cui_button(ui, s->enabled ? "停用" : "启用", .size = CUI_SIZE_SM)) {
-                    np_mcp_set_enabled(st, s->name, !s->enabled);
-                    np_mcp_store_persist(a);
-                }
+            if (cui_button(ui, s->enabled ? "停用" : "启用", .size = CUI_SIZE_SM)) {
+                np_mcp_set_enabled(st, s->name, !s->enabled);
+                np_mcp_store_persist(a);
+                if (s->enabled && a->mcp_runtime && !a->mcp_net_busy)
+                    np_mcp_net_start(a, false);   /* 重新启用：后台重发现 */
+            }
                 if (cui_button(ui, "编辑", .size = CUI_SIZE_SM)) {
                     a->mcp_form = *s;
                     a->mcp_edit = (int)i;
@@ -8898,13 +8952,8 @@ static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
             }
             if (cui_button(ui, "立即发现并接入", .size = CUI_SIZE_SM)) {
                 np_mcp_runtime_t *rt = np_mcp_runtime_get(a);
-                if (rt) {
-                    size_t n = np_mcp_runtime_discover_all(rt);
-                    a->mcp_next_health = (double)time(NULL) + 60.0;
-                    np_toast(a, "MCP 工具发现完成",
-                             n ? "已接入能力注册表；写工具需显式授权" :
-                               "没有可用工具：检查服务器状态、域名白名单与鉴权引用",
-                             n ? CUI_TONE_INFO : CUI_TONE_WARNING);
+                if (rt && !a->mcp_net_busy) {
+                    np_mcp_net_start(a, false);   /* toast 由 poll 发出 */
                 }
             }
         }
@@ -8929,13 +8978,17 @@ static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
                     char row[256];
                     snprintf(row, sizeof row, "%s · %s · %s", derived.id,
                              np_risk_name(reg->risk), reg->health ? "健康" : "降级");
-                    if (cui_checkbox(ui, row, &allowed) &&
+                    if (cui_checkbox(ui, row, &allowed) && !a->mcp_net_busy &&
                         !np_mcp_runtime_set_authorized(a->mcp_runtime, derived.id, allowed))
                         np_toast(a, "工具授权未生效",
                                  "写工具需先在服务器设置中开启 allow_write", CUI_TONE_WARNING);
                 }
             }
         }
+
+        if (a->mcp_net_busy)
+            cui_text(ui, "正在后台发现 / 健康检查…（不阻塞界面）",
+                     .size = 11, .color = CUI_COLOR_TEXT_MUTED);
 
         cui_separator(ui);
 
@@ -8997,7 +9050,9 @@ static void np_mcp_dialog(notepad *a, cui_ctx *ui) {
                     snprintf(a->mcp_test_result, sizeof a->mcp_test_result,
                              "域名门禁拒绝：检查白名单/黑名单（白名单空=拒绝全部）");
                 } else {
-                    /* 临时 store 里放一份，避免污染未保存的编辑缓冲状态。 */
+                    /* 临时 store 里放一份，避免污染未保存的编辑缓冲状态。
+                     * 单服务器 discover + health 同步可接受：一次点击一次
+                     * 往返（默认 15s 超时），且是用户显式触发的测试。 */
                     np_mcp_store_t *tmp = np_mcp_store_create();
                     np_mcp_add(tmp, f);
                     np_mcp_status_t ds = NP_MCP_ERR_ARG;
@@ -17279,11 +17334,14 @@ static void np_frame(cui_ctx *ui, void *user) {
     a->ui = ui;
     np_apply_theme(ui, a);
 
-    /* Batch 6: periodic MCP health pass. Failures are accumulated inside
-     * np_mcp and withdraw tools from the registry after NP_MCP_FAIL_LIMIT. */
-    if (a->mcp_runtime && (double)time(NULL) >= a->mcp_next_health) {
+    /* Batch 6: periodic MCP health pass, on a worker thread (ROADMAP 偏差 3).
+     * Failures are accumulated inside np_mcp and withdraw tools from the
+     * registry after NP_MCP_FAIL_LIMIT. */
+    np_mcp_net_poll(a);
+    if (a->mcp_runtime && !a->mcp_net_busy &&
+        (double)time(NULL) >= a->mcp_next_health) {
         a->mcp_next_health = (double)time(NULL) + 60.0;
-        np_mcp_runtime_health_all(a->mcp_runtime);
+        np_mcp_net_start(a, true);
     }
 
     if (!a->boot_done) {
@@ -17311,6 +17369,10 @@ static void np_frame(cui_ctx *ui, void *user) {
          * Skills into the same capability registry. */
         np_mcp_runtime_get(a);
         np_skill_runtime_get(a);
+        /* Startup MCP discovery on a worker (ROADMAP 偏差 3), scheduled only
+         * after the boot-time Skill sync so the two never write the registry
+         * from different threads. */
+        np_mcp_net_start(a, false);
         a->quiet = true;
         for (int i = 0; i < a->startup_count; i++) {
             if (!strncmp(a->startup[i], "draft:", 6)) {
@@ -19009,7 +19071,17 @@ int main(int argc, char **argv) {
     np_preview_stop_http(&g);
     np_mmv_release_tex(&g);
     np_tex_job_free(&g.tex_job);
-    /* Batch 6: runtime borrows registry / loop / store; free in that order. */
+    /* Batch 6: runtime borrows registry / loop / store; free in that order.
+     * A straggler MCP network worker borrows them too — wait it out first so
+     * destroy never races with the worker's last registry write. Bounded: a
+     * failed NP_BEGIN_THREAD would otherwise leave busy=true forever. */
+    for (int i = 0; i < 15000 && g.mcp_net_busy; i++) {  /* <= 15s */
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(1000);
+#endif
+    }
     np_skill_runtime_destroy(g.skill_runtime); g.skill_runtime = NULL;
     np_mcp_runtime_destroy(g.mcp_runtime); g.mcp_runtime = NULL;
     np_agent_loop_destroy(g.mcp_loop);     g.mcp_loop = NULL;

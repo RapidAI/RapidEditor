@@ -622,8 +622,13 @@ payload-check 的 Job 描述。
    二进制片段改用 `np_ctx_binary_limit` 的 16 字节对齐窗口。
 3. **批次 6**：MCP stdio transport 仍 fail-closed——UI 线程不 spawn 未验证命令；
    HTTP transport 走 `np_net_post_json`，并先过 `np_mcp_domain_allowed` 与
-   `np_sb_check_url`。发现与健康检查目前是同步调用，配置多个高延迟 HTTP
-   服务器时会阻塞 UI，后续应迁到后台 worker。
+   `np_sb_check_url`。**发现与健康检查已迁后台 worker**（`np_mcp_net_start` /
+   `np_mcp_net_worker` / `np_mcp_net_poll`，复用 `NP_BEGIN_THREAD` 模式）：
+   启动、手动「立即发现」、60s 周期健康检查、停用后重新启用四条路径全部
+   worker 化，UI 帧只轮询 `mcp_net_done` 标量；worker 期间禁用授权勾选避免
+   与 `sync` 的 registry 重建竞争。唯一保留同步的是「测试发现 + 健康检查」
+   按钮——单服务器、用户显式触发、默认 15s 超时，可接受。退出时 bounded
+   wait（<=15s）确保 destroy 不与 worker 的 registry 写入竞争。
 4. **批次 7**：Skill 没有"运行入口脚本"的实现——`np_skill_runtime` 的"执行"
    仅把已安装 SKILL.md 的**指令文本**有界、去控制字符后送入模型上下文，
    不执行 `entry`。这是刻意的安全边界，风险仍按 `NP_RISK_EXEC` 分类。
